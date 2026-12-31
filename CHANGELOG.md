@@ -4,6 +4,10 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-12-31
+
+Teardown waits for what it published to reach the broker, and says whether it got there. Requires `ebus-mqtt-client>=0.9.0`.
+
 ### Changed
 
 - `Device.stop()` returns `Optional[bool]`, a DELIVERY signal: `True` when everything the call needed to put on the wire was confirmed on the broker, `False` when something it needed did not get there, and `None` when the call had nothing to land or delivery is not the SDK's to confirm (no client, `announce=False` on a live tree, nothing announced to disconnect, or a connected caller-supplied transport, whose `$state` publishes are issued but cannot be drained because the barrier is owned-only). It was `None`. A caller that wants to warn tests `stop() is False`. `declare_lost()`'s bool is deliberately NOT a delivery signal (it is `set_state`'s `changed`), so the two teardown calls' returns mean different things. `False` covers "certainly did not land", when the link is already down or a device's publish raised, and "not drained within the deadline". A descendant whose `$state=disconnected` publish raises makes the whole call `False`, since the root's drain cannot speak for a device whose final state never reached the transport and the clean disconnect suppresses the will that would correct it ([#124](https://github.com/electrification-bus/python-sdk/issues/124)).
@@ -512,7 +516,8 @@ The 0.2.0 release introduces first-class parent/child device trees on both the d
 
 Initial public release on PyPI. It predates this repo's tagging convention (the earliest tag is `v0.1.4`), so there is no `v0.1.2` tag to read; the published artifact on PyPI is the record of the surface that shipped.
 
-[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.29.0
 [0.28.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.28.0
 [0.27.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.27.0
 [0.26.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.26.0
