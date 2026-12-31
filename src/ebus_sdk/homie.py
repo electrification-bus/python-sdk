@@ -5039,7 +5039,7 @@ class Controller:
         if device_id not in self.devices:
             return
 
-        payload_str = payload.decode("utf-8") if isinstance(payload, bytes) else payload
+        payload_str = _decode_payload(topic, payload)
         device = self.devices[device_id]
 
         # The $description resubscribed behind a device's property filters marks the
@@ -5049,12 +5049,22 @@ class Controller:
             self._description_markers.discard(device_id)
             self._release_slot(device_id)
             try:
-                unchanged = device.description is not None and json.loads(payload_str) == device.description
+                unchanged = (
+                    payload_str is not None
+                    and device.description is not None
+                    and json.loads(payload_str) == device.description
+                )
             except ValueError:
                 unchanged = False
             if unchanged:
                 device.last_seen = time.time()
                 return
+
+        if payload_str is None:
+            # Not UTF-8, so neither a document nor a clear (_decode_payload logged it).
+            # After the marker block, so a device awaiting its marker still gives up its
+            # batch slot, as it does for a clear.
+            return
 
         # A cleared retained topic, not a document: the empty $state removes the device.
         if not payload_str:
