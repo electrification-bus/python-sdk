@@ -4,6 +4,10 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-31
+
+A start-up race on the owned client, and the last inbound handler that decoded without a UTF-8 guard. Requires `ebus-mqtt-client>=0.10.0`.
+
 ### Fixed
 
 - `Controller`: a non-UTF-8 retained `$description` is logged as `reason=payloadNotUtf8` and dropped, where it raised `UnicodeDecodeError` inside the handler. The transport caught it, logged a traceback and dropped the message, so the cost was a logged traceback plus a lost description, which is what [#123](https://github.com/electrification-bus/python-sdk/issues/123) was filed over for the parse-error case. 0.28.0's UTF-8 guard covered `$state`, property values and `$target`; `$description` was the fourth inbound handler and decoded unguarded. The guard sits after the subscription-pacing marker, so a device awaiting its marker still gives up its batch slot, as it does for a cleared `$description` ([#93](https://github.com/electrification-bus/python-sdk/issues/93)).
@@ -525,7 +529,8 @@ The 0.2.0 release introduces first-class parent/child device trees on both the d
 
 Initial public release on PyPI. It predates this repo's tagging convention (the earliest tag is `v0.1.4`), so there is no `v0.1.2` tag to read; the published artifact on PyPI is the record of the surface that shipped.
 
-[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.30.0
 [0.29.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.29.0
 [0.28.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.28.0
 [0.27.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.27.0
