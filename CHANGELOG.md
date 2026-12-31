@@ -4,6 +4,10 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- `MqttDeviceTransport` states that `is_running` is LIFECYCLE rather than link state, and why that matters. It previously described the attribute as what "the device publish path reads to gate publishing on connectivity", which invites a bring-your-own transport to track the link in it. The publish path gates on `is_running or is_connected()`, so tracking the link in both closes that gate for the whole of an outage and the SDK drops publishes the transport exists to hold until the link returns. Raised by a consumer re-exposing the injection point.
+
 ## [0.30.0] — 2026-12-31
 
 A start-up race on the owned client, and the last inbound handler that decoded without a UTF-8 guard. Requires `ebus-mqtt-client>=0.10.0`.

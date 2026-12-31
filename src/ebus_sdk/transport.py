@@ -70,12 +70,23 @@ class MqttControllerTransport(MqttTransport, Protocol):
 class MqttDeviceTransport(MqttTransport, Protocol):
     """What the SDK calls on a client injected into a root ``Device``.
 
-    ``MqttTransport`` plus ``is_connected()`` and the ``is_running`` attribute, which the
-    device publish path reads to gate publishing on connectivity. Like
+    ``MqttTransport`` plus ``is_connected()`` and the ``is_running`` attribute. Like
     ``MqttControllerTransport`` it omits ``start`` / ``stop`` (and ``publish_and_flush``):
     those are owned-only and resolve on the concrete client the SDK builds
     (``Device._owned_client``), never on an injected one, so the no-start/no-stop guarantee
     is a property of the types rather than a promise in a comment.
+
+    **``is_running`` is LIFECYCLE, not link state.** True once the client has been
+    started and until it is stopped, whatever the link is doing in between;
+    ``is_connected()`` is the link. The device publish path gates on
+    ``is_running or is_connected()``, so an implementation that tracks the link in
+    both closes that gate for the whole of an outage, and the SDK then drops publishes
+    that the transport exists to hold until the link returns. That is the worst
+    possible moment to drop them: a tree's values accumulate while it is down and are
+    flushed on connect, and a tree large enough to outlive a bounded hold depends on
+    the reconnect republish rather than on the hold. Report lifecycle here and the link
+    in ``is_connected()``, and a transport with no separate lifecycle can report True
+    for as long as the caller intends to use it.
 
     This protocol has a data member (``is_running``), so use ``isinstance`` for runtime
     checks; ``issubclass`` is unsupported for protocols with non-method members.
