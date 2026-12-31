@@ -1,48 +1,47 @@
-"""``Device.stop()``'s derived flush bound and its delivery result (GH #124).
+"""``Device.stop()``'s drain barrier and its delivery result (GH #124).
 
-The double below models the owned ``MqttClient`` as a queue in front of a broker,
-because the distinction that matters here is between what was handed to the
-transport and what the broker ended up holding. It attaches where this suite
-already patches ``MqttClient.from_config``, which is ABOVE the pre-CONNACK hold: a
-publish issued while the link is down never reaches paho at all, so a double
-attached at ``paho.publish`` cannot see the state the disconnected exits describe.
-Exercising the real hold and flush is ``ebus-mqtt-client``'s own job
-(CONTRIBUTING.md:38).
+The double models the owned ``MqttClient`` as a queue in front of a broker, because
+the distinction that matters is between what was handed to the transport and what the
+broker ended up holding. It attaches where this suite already patches
+``MqttClient.from_config``, which is ABOVE the pre-CONNACK hold: a publish issued
+while the link is down never reaches paho at all, so a double attached at
+``paho.publish`` cannot see the state the disconnected exits describe. Exercising the
+real hold and barrier is ``ebus-mqtt-client``'s own job (CONTRIBUTING.md:38).
+
+Its cost model is deliberately its OWN, unrelated to anything in the SDK. The SDK no
+longer computes a bound, it hands a deadline to the transport, so a test can assert
+what the broker holds under a short deadline versus a generous one without either
+side agreeing on arithmetic that a shared error could hide.
 """
 
-import math
-from typing import Any, Optional
+from typing import Any
 from unittest.mock import patch
 
-import pytest
 
 from ebus_sdk import Device, Node, Property, PropertyDatatype
-from ebus_sdk.homie import (
-    _FLUSH_DERIVED_CAP_S,
-    _FLUSH_FLOOR_S,
-    _FLUSH_PER_WINDOW_S,
-    _PAHO_INFLIGHT_WINDOW,
-    DeviceState,
-    _derived_flush_timeout,
-)
+from ebus_sdk.homie import DeviceState
 
 MQTT_CFG = {"host": "localhost", "port": 1883}
 
+# The double's own notion of what one message costs to land. Nothing in the SDK knows
+# or cares; it exists only so a deadline can be too short or long enough.
+_COST_PER_MESSAGE_S = 0.01
 
-class _FlushingClient:
-    """An owned ``MqttClient`` whose queue drains only as fast as a flush pays for.
 
-    ``publish()`` joins an outgoing queue; nothing lands until a flush. A flush
-    lands as many queued messages as its timeout affords, one in-flight window per
-    QoS round trip, so a bound that is too short lands a prefix and reports False
-    for its own message. ``stop()`` drops whatever is still queued, as a clean
-    DISCONNECT does and as discarding the hold does.
+class _DrainingClient:
+    """An owned ``MqttClient`` whose queue drains only as far as a deadline allows.
 
-    Landing depends on the timeout deliberately: a double whose outcome is
-    independent of the bound cannot test a change whose subject IS the bound.
-    ``land_everything_queued()`` is the escape hatch for arrangement, so a test
-    whose subject is the return value cannot fail because its setup did not finish
-    landing a tree.
+    ``publish()`` joins an outgoing queue; nothing lands until a drain.
+    ``wait_until_drained(timeout)`` lands as many queued messages as the deadline
+    affords and reports whether everything outstanding when it was called got there,
+    which is the real barrier's contract. ``stop()`` drops whatever is still queued,
+    as a clean DISCONNECT does and as discarding the hold does.
+
+    Landing depends on the deadline deliberately: a double whose outcome is
+    independent of it cannot test a change whose subject IS the deadline.
+    ``land_everything_queued()`` is the escape hatch for arrangement, so a test whose
+    subject is the return value cannot fail because its setup did not finish landing
+    a tree.
     """
 
     def __init__(self, *, connected: bool = True) -> None:
@@ -51,7 +50,7 @@ class _FlushingClient:
         self._queued: list[tuple[str, str, int, bool]] = []
         self._landed = 0
         self._delivering = True
-        self.flush_bounds: list[float] = []
+        self.drain_deadlines: list[float] = []
         self.stopped = False
 
     # The surface Device reaches on a client it owns.
@@ -59,18 +58,15 @@ class _FlushingClient:
     def publish(self, topic: str, data: str, qos: int = 1, retain: bool = False) -> None:
         self._queued.append((topic, data, qos, retain))
 
-    def publish_and_flush(
-        self, topic: str, data: str, qos: int = 1, retain: bool = False, timeout: float = 1.0
-    ) -> bool:
-        self.flush_bounds.append(timeout)
+    def wait_until_drained(self, timeout: float = 5.0) -> bool:
+        self.drain_deadlines.append(timeout)
         if not self._connected:
             return False
-        self._queued.append((topic, data, qos, retain))
-        position = len(self._queued)
+        outstanding = len(self._queued)
         if self._delivering:
-            affordable = self._landed + self._affordable(timeout, qos)
-            self._landed = max(self._landed, min(position, affordable))
-        return position <= self._landed
+            affordable = self._landed + int(timeout / _COST_PER_MESSAGE_S)
+            self._landed = max(self._landed, min(outstanding, affordable))
+        return self._landed >= outstanding
 
     def subscribe(self, sub: str, param: Any, qos: int = 1) -> None:
         pass
@@ -87,17 +83,6 @@ class _FlushingClient:
         del self._queued[self._landed :]
 
     # Test affordances.
-
-    @staticmethod
-    def _affordable(timeout: float, qos: int) -> int:
-        """How many UNLANDED messages a flush of ``timeout`` can land at ``qos``.
-
-        Mirrors the SDK's own derivation so that a derived bound is exactly
-        sufficient for the backlog it was derived from, and the floor is headroom.
-        """
-        if qos <= 0:
-            return 1 << 30
-        return _PAHO_INFLIGHT_WINDOW * int(timeout // (qos * _FLUSH_PER_WINDOW_S))
 
     def land_everything_queued(self) -> None:
         """Arrangement only: the network catching up, with no reference to time."""
@@ -120,21 +105,18 @@ class _FlushingClient:
         return held
 
 
-def _tree(client: _FlushingClient, *, properties: int = 1, qos: Optional[int] = None) -> Device:
+def _tree(client: _DrainingClient, *, properties: int = 1) -> Device:
     """A root with ``properties`` published retained values, all landed."""
     node = Node(id="n", name="N", type="t")
-    kwargs: dict[str, Any] = {"mqtt_cfg": MQTT_CFG}
-    if qos is not None:
-        kwargs["qos"] = qos
     with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
-        device = Device(id="root", name="Root", type="dev.test", nodes=[node], **kwargs)
+        device = Device(id="root", name="Root", type="dev.test", mqtt_cfg=MQTT_CFG, nodes=[node])
     for index in range(properties):
         node.add_property(Property(id=f"p{index}", value=index, datatype=PropertyDatatype.INTEGER))
     client.land_everything_queued()
     return device
 
 
-def _injected_tree(client: _FlushingClient) -> Device:
+def _injected_tree(client: _DrainingClient) -> Device:
     node = Node(id="n", name="N", type="t")
     device = Device(id="root", name="Root", type="dev.test", mqttc=client, nodes=[node])
     node.add_property(Property(id="p0", value=0, datatype=PropertyDatatype.INTEGER))
@@ -142,104 +124,102 @@ def _injected_tree(client: _FlushingClient) -> Device:
     return device
 
 
-# The bound
+# The deadline reaches the barrier
 
 
-# Counts chosen so an off-by-one CROSSES a ceil() boundary instead of being swallowed
-# by it. Three consecutive integers span at most two windows, so one count can only
-# catch one direction: ahead=200 catches an over-count, ahead=201 an under-count. An
-# earlier revision of this branch shipped an over-count on every path, so the class is
-# pinned from both sides rather than from the side that happened to go wrong.
-@pytest.mark.parametrize(("properties", "ahead"), [(198, 200), (199, 201)])
-def test_a_deleted_tree_sizes_its_flush_from_the_clears_it_queued(properties, ahead):
-    client = _FlushingClient()
-    device = _tree(client, properties=properties)
+def test_stop_hands_its_deadline_to_the_barrier():
+    client = _DrainingClient()
+    device = _tree(client)
+    device.stop(flush_timeout=3.5)
+    assert client.drain_deadlines == [3.5]
+
+
+def test_declare_lost_hands_its_deadline_to_the_barrier():
+    client = _DrainingClient()
+    device = _tree(client)
+    device.declare_lost(flush_timeout=2.5)
+    assert client.drain_deadlines == [2.5]
+
+
+def test_a_deleted_tree_drains_before_disconnecting():
+    client = _DrainingClient()
+    device = _tree(client, properties=3)
     device.delete()
     assert device.stop() is True
-    (bound,) = client.flush_bounds
-    # Ahead of stop()'s own re-clear: the values, plus $state and $description.
-    expected_windows = math.ceil(ahead / _PAHO_INFLIGHT_WINDOW)
-    assert bound == pytest.approx(_FLUSH_FLOOR_S + expected_windows * 2 * _FLUSH_PER_WINDOW_S)
-    assert bound > _FLUSH_FLOOR_S
+    assert client.retained == {}  # every retained topic retracted
 
 
-def test_a_tree_too_large_for_the_flat_bound_lands_under_the_derived_one():
-    flat = _FlushingClient()
-    flat_device = _tree(flat, properties=340)
-    flat_device.delete()
-    assert flat_device.stop(flush_timeout=_FLUSH_FLOOR_S) is False
-    assert flat.retained  # a prefix landed; the tail did not
-
-    derived = _FlushingClient()
-    derived_device = _tree(derived, properties=340)
-    derived_device.delete()
-    assert derived_device.stop() is True
-    assert derived.retained == {}  # every retained topic retracted
+# A deadline too short loses the tail, on both teardown paths
 
 
-def test_an_explicit_flush_timeout_wins_and_is_not_capped():
-    client = _FlushingClient()
-    device = _tree(client, properties=200)
-    device.delete()
-    device.stop(flush_timeout=_FLUSH_DERIVED_CAP_S * 3)
-    assert client.flush_bounds == [_FLUSH_DERIVED_CAP_S * 3]
+def test_a_backlog_larger_than_the_deadline_affords_loses_its_tail():
+    short = _DrainingClient()
+    short_device = _tree(short, properties=340)
+    short_device.delete()
+    assert short_device.stop(flush_timeout=_COST_PER_MESSAGE_S) is False
+    assert short.retained  # a prefix landed; the tail did not
+
+    generous = _DrainingClient()
+    generous_device = _tree(generous, properties=340)
+    generous_device.delete()
+    assert generous_device.stop(flush_timeout=60.0) is True
+    assert generous.retained == {}
 
 
-def test_the_derivation_floors_scales_and_caps():
-    """The pure derivation, so the integration tests above can stay small."""
-    assert _derived_flush_timeout(0, 2) == _FLUSH_FLOOR_S
-    assert _derived_flush_timeout(200, 0) == _FLUSH_FLOOR_S  # QoS 0 needs no round trip
-    one_window = _FLUSH_FLOOR_S + 1 * 2 * _FLUSH_PER_WINDOW_S
-    assert _derived_flush_timeout(1, 2) == pytest.approx(one_window)
-    assert _derived_flush_timeout(_PAHO_INFLIGHT_WINDOW, 2) == pytest.approx(one_window)
-    assert _derived_flush_timeout(_PAHO_INFLIGHT_WINDOW + 1, 2) > one_window
-    assert _derived_flush_timeout(1_000_000, 2) == _FLUSH_DERIVED_CAP_S
+def test_declare_lost_lands_only_under_a_deadline_that_covers_the_backlog():
+    def built(client: _DrainingClient) -> Device:
+        device = _tree(client, properties=60)
+        device.delete()
+        return device
+
+    short = _DrainingClient()
+    built(short).declare_lost(flush_timeout=_COST_PER_MESSAGE_S)
+    assert short.retained.get("ebus/5/root/$state") != DeviceState.LOST.value
+
+    generous = _DrainingClient()
+    built(generous).declare_lost(flush_timeout=60.0)
+    assert generous.retained["ebus/5/root/$state"] == DeviceState.LOST.value
 
 
-def test_qos_0_stays_at_the_floor_however_deep_the_queue():
-    client = _FlushingClient()
-    device = _tree(client, properties=200, qos=0)
-    device.delete()
-    assert device.stop() is True
-    assert client.flush_bounds == [_FLUSH_FLOOR_S]
+def test_a_graceful_stop_of_a_wide_tree_needs_a_deadline_for_its_descendants():
+    def built(client: _DrainingClient) -> Device:
+        root = _tree(client)
+        with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
+            for index in range(60):
+                child = Device(id=f"c{index}", name="C", type="dev.test", parent=root)
+                with child.state_transition():
+                    pass
+        client.land_everything_queued()
+        return root
+
+    short = _DrainingClient()
+    assert built(short).stop(flush_timeout=_COST_PER_MESSAGE_S) is False
+    assert short.retained["ebus/5/c59/$state"] == DeviceState.READY.value  # never moved
+
+    generous = _DrainingClient()
+    assert built(generous).stop(flush_timeout=60.0) is True
+    assert generous.retained["ebus/5/c59/$state"] == DeviceState.DISCONNECTED.value
 
 
-@pytest.mark.parametrize(("children", "ahead"), [(20, 20), (21, 21)])
-def test_a_graceful_stop_sizes_its_flush_from_the_tree_it_announces(children, ahead):
-    client = _FlushingClient()
-    root = _tree(client, properties=1)
-    with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
-        for index in range(children):
-            child = Device(id=f"c{index}", name="C", type="dev.test", parent=root)
-            with child.state_transition():
-                pass
-    client.land_everything_queued()
-    assert root.stop() is True
-    (bound,) = client.flush_bounds
-    # The root is flushed last, so what is ahead of it is every other announced device.
-    expected_windows = math.ceil(ahead / _PAHO_INFLIGHT_WINDOW)
-    assert bound == pytest.approx(_FLUSH_FLOOR_S + expected_windows * 2 * _FLUSH_PER_WINDOW_S)
-
-
-# The result
+# The result, exit by exit
 
 
 def test_a_confirmed_graceful_stop_returns_true():
-    client = _FlushingClient()
+    client = _DrainingClient()
     device = _tree(client)
     assert device.stop() is True
     assert client.retained["ebus/5/root/$state"] == DeviceState.DISCONNECTED.value
 
 
-def test_an_unconfirmed_flush_returns_false():
-    client = _FlushingClient()
+def test_an_undrained_stop_returns_false():
+    client = _DrainingClient()
     device = _tree(client)
     client.stall()
     assert device.stop() is False
 
 
 def test_a_deleted_tree_with_the_link_down_reports_its_clears_did_not_land():
-    client = _FlushingClient()
+    client = _DrainingClient()
     device = _tree(client, properties=3)
     client._connected = False
     device.delete()
@@ -248,7 +228,7 @@ def test_a_deleted_tree_with_the_link_down_reports_its_clears_did_not_land():
 
 def test_even_a_bare_deleted_tree_has_clears_that_did_not_land():
     """delete() clears $state and $description unconditionally, published or not."""
-    client = _FlushingClient()
+    client = _DrainingClient()
     with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
         device = Device(id="root", name="Root", type="dev.test", mqtt_cfg=MQTT_CFG)
     client._connected = False
@@ -262,56 +242,55 @@ def test_no_client_returns_none():
 
 
 def test_announce_false_on_a_live_tree_returns_none():
-    client = _FlushingClient()
+    client = _DrainingClient()
     device = _tree(client)
     assert device.stop(announce=False) is None
-    assert client.flush_bounds == []
+    assert client.drain_deadlines == []
 
 
 def test_an_injected_transport_returns_none():
-    client = _FlushingClient()
+    client = _DrainingClient()
     device = _injected_tree(client)
     assert device.stop() is None
-    assert client.flush_bounds == []
+    assert client.drain_deadlines == []
     assert not client.stopped
 
 
+def test_a_deleted_tree_on_an_injected_transport_returns_none():
+    client = _DrainingClient()
+    device = _injected_tree(client)
+    device.delete()
+    assert device.stop() is None
+    assert client.drain_deadlines == []
+
+
 def test_an_unreachable_broker_reports_the_skipped_disconnected():
-    client = _FlushingClient()
+    client = _DrainingClient()
     device = _tree(client)
     client._connected = False
     assert device.stop() is False
 
 
 def test_an_unreachable_broker_with_nothing_announced_returns_none():
-    client = _FlushingClient()
+    client = _DrainingClient()
     with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
         device = Device(id="root", name="Root", type="dev.test", mqtt_cfg=MQTT_CFG)
     client._connected = False
     assert device.stop() is None
 
 
-# The count
-
-
-def test_delete_all_from_mqtt_counts_only_the_clears_it_published():
-    client = _FlushingClient()
-    node = Node(id="n", name="N", type="t")
+def test_a_connected_tree_with_nothing_announced_returns_none():
+    client = _DrainingClient()
     with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
-        device = Device(id="root", name="Root", type="dev.test", mqtt_cfg=MQTT_CFG, nodes=[node])
-    node.add_property(Property(id="kept", value=1, datatype=PropertyDatatype.INTEGER))
-    node.add_property(Property(id="event", value=1, datatype=PropertyDatatype.INTEGER, retained=False))
-    node.add_property(Property(id="never", value=None, datatype=PropertyDatatype.INTEGER))
-    device.publish_alert("a1", "something")
-    # One retained value, one $description, one alert. The event property has no
-    # retained topic and the never-published one has nothing to retract.
-    assert device.delete_all_from_mqtt() == 3
+        device = Device(id="root", name="Root", type="dev.test", mqtt_cfg=MQTT_CFG)
+    assert device.stop() is None
+    assert client.drain_deadlines == []
 
 
 def test_a_descendant_whose_publish_failed_is_reported():
-    """The root's own flush cannot speak for a child whose $state never went out."""
+    """The root's own drain cannot speak for a child whose $state never went out."""
 
-    class _RefusingChild(_FlushingClient):
+    class _RefusingChild(_DrainingClient):
         refusing = False
 
         def publish(self, topic: str, data: str, qos: int = 1, retain: bool = False) -> None:
@@ -331,104 +310,10 @@ def test_a_descendant_whose_publish_failed_is_reported():
     assert client.retained["ebus/5/c0/$state"] == DeviceState.READY.value
 
 
-def test_a_graceful_stop_of_a_wide_tree_lands_only_under_the_derived_bound():
-    def built(client: _FlushingClient) -> Device:
-        root = _tree(client)
-        with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
-            for index in range(60):
-                child = Device(id=f"c{index}", name="C", type="dev.test", parent=root)
-                with child.state_transition():
-                    pass
-        client.land_everything_queued()
-        return root
-
-    flat = _FlushingClient()
-    assert built(flat).stop(flush_timeout=_FLUSH_FLOOR_S) is False
-    assert flat.retained["ebus/5/c59/$state"] == DeviceState.READY.value  # never retracted
-
-    derived = _FlushingClient()
-    assert built(derived).stop() is True
-    assert derived.retained["ebus/5/c59/$state"] == DeviceState.DISCONNECTED.value
-
-
-def test_a_deleted_tree_on_an_injected_transport_returns_none():
-    client = _FlushingClient()
-    device = _injected_tree(client)
-    device.delete()
-    assert device.stop() is None
-    assert client.flush_bounds == []
-
-
-def test_a_connected_tree_with_nothing_announced_returns_none():
-    client = _FlushingClient()
-    with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
-        device = Device(id="root", name="Root", type="dev.test", mqtt_cfg=MQTT_CFG)
-    assert device.stop() is None
-    assert client.flush_bounds == []
-
-
-def test_retracting_a_value_outside_delete_also_sizes_the_flush():
-    """set_value(None), delete_property() and delete_node() all retract through
-    clear_value(), which is where the tally is taken."""
-    client = _FlushingClient()
-    node = Node(id="n", name="N", type="t")
-    with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
-        device = Device(id="root", name="Root", type="dev.test", mqtt_cfg=MQTT_CFG, nodes=[node])
-    properties = [Property(id=f"p{i}", value=i, datatype=PropertyDatatype.INTEGER) for i in range(60)]
-    for prop in properties:
-        node.add_property(prop)
-    client.land_everything_queued()
-    for prop in properties:
-        prop.set_value(None)
-    assert device._unflushed_clears == 60
-    device.stop()
-    (bound,) = client.flush_bounds
-    assert bound > _FLUSH_FLOOR_S
-    assert device._unflushed_clears == 0
-
-
-def test_a_confirmed_declare_lost_clears_the_backlog():
-    client = _FlushingClient()
-    device = _tree(client, properties=3)
-    device.delete()
-    queued = device._unflushed_clears
-    assert queued
-    assert device.declare_lost() is True
-    assert device._unflushed_clears == 0
-
-
-def test_declare_lost_sizes_its_flush_from_the_backlog():
-    """A flat bound loses the `lost` behind an ordinary tree's traffic, and a caller
-    that disconnects cleanly afterwards has no will to fall back on."""
-    flat = _FlushingClient()
-    flat_device = _tree(flat, properties=340)
-    flat_device.delete()
-    assert flat_device.declare_lost() is True
-    assert flat.flush_bounds == [_FLUSH_DERIVED_CAP_S]
-
-    explicit = _FlushingClient()
-    explicit_device = _tree(explicit, properties=340)
-    explicit_device.delete()
-    explicit_device.declare_lost(flush_timeout=_FLUSH_FLOOR_S)
-    assert explicit.flush_bounds == [_FLUSH_FLOOR_S]
-
-
-def test_declare_lost_lands_only_under_the_sized_bound():
-    def built(client: _FlushingClient) -> Device:
-        node = Node(id="n", name="N", type="t")
-        with patch("ebus_sdk.homie.MqttClient.from_config", return_value=client):
-            device = Device(id="root", name="Root", type="dev.test", mqtt_cfg=MQTT_CFG, nodes=[node])
-        for index in range(60):
-            node.add_property(Property(id=f"p{index}", value=index, datatype=PropertyDatatype.INTEGER))
-        client.land_everything_queued()
-        for prop in list(node._properties.values()):
-            prop.set_value(None)
-        return device
-
-    flat = _FlushingClient()
-    built(flat).declare_lost(flush_timeout=_FLUSH_FLOOR_S)
-    assert flat.retained["ebus/5/root/$state"] == DeviceState.READY.value  # the lost never landed
-
-    sized = _FlushingClient()
-    built(sized).declare_lost()
-    assert sized.retained["ebus/5/root/$state"] == DeviceState.LOST.value
+def test_declare_lost_still_returns_whether_the_state_moved():
+    """Its bool is set_state's `changed`, deliberately not a delivery signal."""
+    client = _DrainingClient()
+    device = _tree(client)
+    client.stall()
+    assert device.declare_lost() is True  # undrained, but the state moved
+    assert device.declare_lost() is False  # already lost

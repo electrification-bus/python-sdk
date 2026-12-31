@@ -82,13 +82,14 @@ class TestStopAnnouncesEveryDevice:
         root.stop()
 
         states = [(t, p) for t, p in _publishes(client) if t.endswith("/$state")]
+        # One list, in order: the root rides the same publish() as its descendants and
+        # goes last, so the barrier that follows it covers theirs too.
         assert states == [
             (f"{BASE}/grandchild/$state", "disconnected"),
             (f"{BASE}/child/$state", "disconnected"),
+            (f"{BASE}/root/$state", "disconnected"),
         ]
-        # The root goes last, flushed, before the clean stop.
-        client.publish_and_flush.assert_called_once()
-        assert client.publish_and_flush.call_args.args[:2] == (f"{BASE}/root/$state", "disconnected")
+        client.wait_until_drained.assert_called_once()
         client.stop.assert_called_once()
         assert root.state() == child.state() == DeviceState.DISCONNECTED
 
@@ -100,7 +101,7 @@ class TestStopAnnouncesEveryDevice:
         child.stop()
 
         assert (f"{BASE}/child/$state", "disconnected") in _publishes(client)
-        assert client.publish_and_flush.call_args.args[0] == f"{BASE}/root/$state"
+        assert _publishes(client)[-1][0] == f"{BASE}/root/$state"
 
     def test_injected_stop_publishes_disconnected_for_every_device(self):
         client = _mock_mqtt_client()
@@ -114,7 +115,7 @@ class TestStopAnnouncesEveryDevice:
             (f"{BASE}/child/$state", "disconnected"),
             (f"{BASE}/root/$state", "disconnected"),
         ]
-        client.publish_and_flush.assert_not_called()
+        client.wait_until_drained.assert_not_called()
         client.stop.assert_not_called()
 
 
@@ -137,7 +138,7 @@ class TestSilentStopIsABadDisconnect:
         names = [c[0] for c in order.mock_calls]
         assert names.index("loop_stop") < names.index("shutdown") < names.index("stop")
         client.mqttc.socket.return_value.shutdown.assert_called_once_with(socket.SHUT_RDWR)
-        client.publish_and_flush.assert_not_called()
+        client.wait_until_drained.assert_not_called()
 
     def test_declare_lost_then_silent_stop_publishes_lost_and_lets_the_will_fire(self):
         root, client = _make_root()
@@ -147,7 +148,7 @@ class TestSilentStopIsABadDisconnect:
         root.declare_lost()
         root.stop(announce=False)
 
-        assert client.publish_and_flush.call_args.args[:2] == (f"{BASE}/root/$state", "lost")
+        assert (f"{BASE}/root/$state", "lost") in _publishes(client)
         assert all(p != "disconnected" for _, p in _publishes(client))
         client.mqttc.socket.return_value.shutdown.assert_called_once()
 
@@ -219,10 +220,9 @@ class TestDeletedDeviceStaysDeleted:
         root.stop()
 
         assert not [t for t, _ in _publishes(client) if t.endswith("/$state")]
-        # The only flushed publish re-clears the root's $state, so delete()'s queued
-        # clears reach the broker before the disconnect.
-        client.publish_and_flush.assert_called_once()
-        assert client.publish_and_flush.call_args.args[:2] == (f"{BASE}/root/$state", "")
+        # Nothing is announced, but the barrier waits for delete()'s queued clears to
+        # reach the broker before the disconnect.
+        client.wait_until_drained.assert_called_once()
         client.stop.assert_called_once()
 
     def test_delete_then_silent_stop_disconnects_cleanly(self):
