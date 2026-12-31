@@ -30,7 +30,16 @@ classifiers = [
 dependencies = [
     # MQTT transport lives in ebus-mqtt-client, which pins paho-mqtt; the SDK
     # does not import paho directly, so paho is a transitive dependency (not
-    # declared here). Floor 0.8.0: after a dropped link it takes back the QoS 1
+    # declared here). Floor 0.9.0: wait_until_drained() is a bounded barrier for
+    # everything already published, which is what Device.stop() and declare_lost()
+    # wait on. It replaced a heuristic here that sized a flush from a tally of
+    # retractions times paho's in-flight window: that could only ever be a proxy,
+    # because nothing told the SDK when a clear landed, and the barrier snapshots
+    # what is outstanding at entry so it terminates under live traffic where a
+    # poll for an empty queue would not (electrification-bus/ebus-mqtt-client#29).
+    # The same release names client.py's logger, so a consumer can re-level the
+    # transport's records, and logs the previously silent publish_and_flush expiry.
+    # Earlier floors, still relied on: 0.8.0: after a dropped link it takes back the QoS 1
     # and 2 messages paho still holds and sends them before on_connect, where
     # paho replayed them after the SDK's on-connect refresh_tree, so an older
     # retained value overwrote the fresh one (electrification-bus/
@@ -66,7 +75,7 @@ dependencies = [
     # on_disconnect_callback the disconnect hook adopts (SDK-al5); 0.1.8 added the
     # connect_async construction the resilient-connect behavior relies on (older
     # clients raised ConnectionRefusedError on a down broker).
-    "ebus-mqtt-client>=0.8.0",
+    "ebus-mqtt-client>=0.9.0",
 ]
 
 [project.optional-dependencies]

@@ -38,9 +38,9 @@ def _subscribed(client):
     return [str(c.args[0]) for c in client.subscribe.call_args_list if c.args]
 
 
-def _flushed(client):
-    """Topics sent via publish_and_flush, the owned-client path stop()/declare_lost() take."""
-    return [str(c.args[0]) for c in client.publish_and_flush.call_args_list if c.args]
+def _final_state_topics(client):
+    """`$state` topics published, the owned path stop()/declare_lost() take before draining."""
+    return [str(c.args[0]) for c in client.publish.call_args_list if c.args and str(c.args[0]).endswith("/$state")]
 
 
 # --- the default is unchanged ------------------------------------------------
@@ -152,15 +152,15 @@ def test_declare_lost_uses_the_domain():
     device.declare_lost()
     # An owned client flushes, so the deliberate-death announcement goes out
     # through publish_and_flush rather than publish.
-    assert "homie/5/dev-1/$state" in _flushed(client)
-    assert not [t for t in _flushed(client) if t.startswith("ebus/")]
+    assert "homie/5/dev-1/$state" in _final_state_topics(client)
+    assert not [t for t in _final_state_topics(client) if t.startswith("ebus/")]
 
 
 def test_stop_announces_disconnected_under_the_domain():
     device, client = _device(homie_domain="homie")
     device.set_state(DeviceState.READY)
     device.stop()
-    assert "homie/5/dev-1/$state" in _flushed(client)
+    assert "homie/5/dev-1/$state" in _final_state_topics(client)
 
 
 # --- the domain is a property of the TREE ------------------------------------

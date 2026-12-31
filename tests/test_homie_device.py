@@ -2405,12 +2405,12 @@ class TestDeviceStop:
 
         device.stop()
 
-        # Graceful $state=disconnected flushed before teardown.
-        mock_client.publish_and_flush.assert_called_once()
-        args, kwargs = mock_client.publish_and_flush.call_args
+        # Graceful $state=disconnected, then the barrier drains it before teardown.
+        args, kwargs = mock_client.publish.call_args
         assert args[0] == f"{EBUS_HOMIE_DOMAIN}/{EBUS_HOMIE_VERSION_MAJOR}/dev-stop/$state"
         assert args[1] == DeviceState.DISCONNECTED.value == "disconnected"
         assert kwargs["retain"] is True
+        mock_client.wait_until_drained.assert_called_once()
         assert device._state == DeviceState.DISCONNECTED
         # Bounded client stop, then the reference is cleared.
         mock_client.stop.assert_called_once()
@@ -2477,8 +2477,8 @@ class TestDeviceDeclareLost:
 
         assert device.declare_lost() is True
 
-        mock_client.publish_and_flush.assert_called_once()
-        args, kwargs = mock_client.publish_and_flush.call_args
+        mock_client.wait_until_drained.assert_called_once()
+        args, kwargs = mock_client.publish.call_args
         assert args[0] == f"{EBUS_HOMIE_DOMAIN}/{EBUS_HOMIE_VERSION_MAJOR}/dev-1/$state"
         assert args[1] == DeviceState.LOST.value == "lost"
         # A plain str, not the StrEnum member: on Python < 3.11 (CI runs 3.10)
@@ -2486,7 +2486,7 @@ class TestDeviceDeclareLost:
         # its payload would put that on the wire. `==` alone cannot see the difference.
         assert type(args[1]) is str
         assert kwargs["retain"] is True
-        assert kwargs["timeout"] == 1.0
+        assert mock_client.wait_until_drained.call_args.kwargs["timeout"] == 5.0
         assert device._state == DeviceState.LOST
 
     def test_payload_and_topic_match_the_will(self, mock_paho):
@@ -2496,7 +2496,7 @@ class TestDeviceDeclareLost:
 
         device.declare_lost()
 
-        topic, payload = mock_client.publish_and_flush.call_args.args[:2]
+        topic, payload = mock_client.publish.call_args.args[:2]
         assert (topic, payload) == (device.will()["topic"], device.will()["payload"])
 
     def test_returns_true_once_then_false_when_already_lost(self, mock_paho):
@@ -2523,11 +2523,11 @@ class TestDeviceDeclareLost:
         root, mock_client = _make_device(mock_paho, device_id="panel-1")
         child = Device(id="circuit-a", parent=root)
         mock_client.is_connected.return_value = True
-        mock_client.publish_and_flush.reset_mock()
+        mock_client.publish.reset_mock()
 
         assert child.declare_lost() is True
 
-        assert mock_client.publish_and_flush.call_args.args[0].endswith("/panel-1/$state")
+        assert mock_client.publish.call_args.args[0].endswith("/panel-1/$state")
         assert root._state == DeviceState.LOST
 
     def test_moves_state_even_when_the_broker_is_unreachable(self, mock_paho):
