@@ -163,6 +163,36 @@ EBUS_HOMIE_MQTT_QOS_DEFAULT = "2"
 
 EBUS_HOMIE_MQTT_QOS = int(os.environ.get("EBUS_HOMIE_MQTT_QOS_SITE", EBUS_HOMIE_MQTT_QOS_DEFAULT))
 
+# Inputs to Device.stop()'s derived flush bound. Private and NOT part of the
+# contract: a caller that needs a specific bound passes flush_timeout=.
+#
+# publish_and_flush waits on one message's own ack, so a final flush covers a
+# backlog only because paho sends in order and holds a QoS 1 or 2 message until
+# that ack. The backlog therefore costs one round trip per in-flight window per
+# QoS round trip, and a flat bound is too short for any tree whose retractions
+# exceed one window: measured against mosquitto, at most 32 of a 342-topic
+# tree's clears landed under the old flat 1.0 (GH #124).
+_FLUSH_FLOOR_S = 1.0  # one round trip on an already-drained queue
+_FLUSH_PER_WINDOW_S = 0.25  # one round trip on a slow link
+# A 342-topic tree at QoS 2, the case GH #124 was measured on, needs ~9 s, so a
+# lower cap would not serve the change's own motivating case. A caller with a
+# tighter shutdown budget (a SIGTERM deadline) passes flush_timeout= instead.
+_FLUSH_DERIVED_CAP_S = 10.0
+_PAHO_INFLIGHT_WINDOW = 20  # paho's default max_inflight_messages, which nothing here changes
+
+
+def _derived_flush_timeout(queued_ahead: int, qos: int) -> float:
+    """A flush bound for a message with ``queued_ahead`` messages in front of it.
+
+    The floor pays for the flushed message's own round trip, so ``queued_ahead``
+    counts only what must drain before it. QoS 0 needs no round trip, so it stays at
+    the floor however deep the queue.
+    """
+    if queued_ahead <= 0 or qos <= 0:
+        return _FLUSH_FLOOR_S
+    windows = math.ceil(queued_ahead / _PAHO_INFLIGHT_WINDOW)
+    return min(_FLUSH_DERIVED_CAP_S, _FLUSH_FLOOR_S + windows * qos * _FLUSH_PER_WINDOW_S)
+
 
 def validate_json_format(value: Any, format_schema: Union[str, dict, None]) -> Optional[str]:
     """Validate a decoded ``json``-property value against its ``$format`` JSONSchema.
@@ -1314,6 +1344,19 @@ class Property:
         _check_property_description(self._id, self._datatype, new_format)
         self._format = new_format
 
+    def _tally_retraction(self) -> None:
+        """Record one published retained-value retraction on the tree's root.
+
+        Best-effort and never raises: a property whose node or device chain is
+        incomplete simply does not contribute to the bound.
+        """
+        node = getattr(self, "_node", None)
+        device = node.device() if node is not None else None
+        if device is None:
+            return
+        with contextlib.suppress(Exception):
+            device.root()._unflushed_clears += 1
+
     def coerced_value(self) -> Optional[str]:
         """
         Returns the property's value (potentially rounded) as its Homie 5 payload
@@ -1608,6 +1651,10 @@ class Property:
                 # Publishing empty string clears retained message
                 mqttc.publish(topic, "", retain=True, qos=self._qos)
                 logger.info(f"reason=propertyClearedValue,propertyID={self._id},topic={topic}")
+                # Counted for stop()'s flush bound, like delete()'s clears: this is the
+                # one chokepoint for retracting a retained value, so set_value(None),
+                # Node.delete_property() and Device.delete_node() are covered here.
+                self._tally_retraction()
                 self._ever_published = False  # FIX: Reset the flag
                 # The memo means "the broker holds this payload on this topic"; the
                 # retraction above has just made that false (GH #50).
@@ -2337,6 +2384,12 @@ class Device:
         self._owned_client: Optional[MqttClient] = None
         self._state = None
         self._qos = qos
+        # Retained clears this tree has published and not yet flushed, counted as they
+        # are issued rather than derived from the tree: by the time stop() runs,
+        # delete_all_from_mqtt() has emptied _nodes and delete() has emptied _children,
+        # and each clear path can publish nothing (no client, or a raising transport).
+        # Accumulates on the root across delete() calls; stop() consumes and resets it.
+        self._unflushed_clears = 0
         # The consumer's asyncio event loop for dispatching inbound /set callbacks on
         # settable properties. Set once per tree on the root and propagated to every
         # property via add_node() / Node.add_property() (like _qos), rather than
@@ -2616,7 +2669,9 @@ class Device:
         mqttc = self.root().mqttc
         return bool(mqttc and mqttc.is_connected())
 
-    def stop(self, *, announce: bool = True, flush_timeout: float = 1.0, stop_timeout: float = 2.0) -> None:
+    def stop(
+        self, *, announce: bool = True, flush_timeout: Optional[float] = None, stop_timeout: float = 2.0
+    ) -> Optional[bool]:
         """Gracefully and promptly tear down this device tree's MQTT connection.
 
         Publishes a final ``$state=disconnected`` for EVERY device in the tree
@@ -2628,7 +2683,8 @@ class Device:
         root-to-child cascade (convention.md:262-267) covers only ``lost``. This is
         a TREE-level teardown: a call on any device stops the whole tree.
 
-        BOUNDED end to end (at most ~``flush_timeout`` + ``stop_timeout``): if the
+        BOUNDED end to end (at most ~the flush bound + ``stop_timeout``, so ~12s at
+        the derived bound's 10s cap and ~3s at the 1s floor): if the
         broker is unreachable the disconnected publishes are skipped and ``stop()``
         still returns promptly, so a shutting-down process never stalls on a dead
         broker. The root's publish is the one flushed; it is sent last, so the
@@ -2659,22 +2715,90 @@ class Device:
         After ``delete()`` on the root, ``stop()`` announces nothing in either mode
         and always disconnects cleanly: the device no longer exists
         (convention.md:288), and a ``disconnected`` or a will-driven ``lost`` would
-        re-create it as a bare ``$state`` with no ``$description``.
+        re-create it as a bare ``$state`` with no ``$description``. ``announce=False``
+        is therefore inert after a root ``delete()``.
+
+        ``flush_timeout=None`` (the default) SIZES the bound, because the flush waits
+        on one message's own ack and covers the rest only through paho's in-order
+        send: a flat bound is too short for any tree whose backlog exceeds one
+        in-flight window. A float overrides it and is not capped; the derived value
+        is capped at 10s, so a caller with a shutdown deadline passes its own bound
+        rather than inheriting that. The derivation is NOT part of the contract.
+
+        What it is sized from is every retained RETRACTION this tree has published
+        since its last confirmed flush, counted at the publish site so that a method
+        contributes whether or not ``delete()`` made the call: ``clear_value()`` (and
+        so ``set_value(None)``, ``Node.delete_property()`` and ``delete_node()``),
+        ``clear_alert()``, ``clear_retained_topic()`` and ``delete_all_from_mqtt()``.
+        Plus the ``disconnected`` publishes this call is about to make.
+
+        It is a PROXY for how much is still queued, not a measurement of it, in two
+        ways. Nothing tells the SDK when a clear lands, so a long-lived tree that
+        retracts repeatedly without a flush sizes from its whole history and drifts
+        toward the cap, which costs time on a stalled broker and nothing on a healthy
+        one; a non-zero tally can therefore coexist with a fully delivered backlog,
+        which is why nothing here turns one into a ``False``. And ordinary publishes
+        are not counted at all, so a child ``delete()``'s parent re-announcement
+        (``init``, ``$description``, ``ready``) sits in the queue unsized: three per
+        call, and none at all for a root ``delete()``. A pending-depth barrier on the
+        transport would replace the proxy (GH #124, #29).
+
+        RETURNS whether what this call needed to put on the wire got there, which is
+        a DELIVERY signal. ``declare_lost()``'s bool is deliberately not one, so the
+        two teardown calls' returns mean different things:
+
+        * ``True``  everything this call needed to land was confirmed on the broker.
+        * ``False`` something it needed to land did not get there. This covers both
+          "certainly did not", when the link is already down and the clears are about
+          to be discarded with the transport's hold, and "not confirmed within the
+          bound", when a flush expired. The log records which.
+        * ``None``  this call had nothing to land, or delivery here is not the SDK's
+          to confirm: no client, ``announce=False`` on a live tree, a tree with
+          nothing announced to disconnect, or a caller-supplied transport that is
+          connected, whose ``$state`` publishes ARE issued but cannot be flushed
+          (``publish_and_flush`` is owned-only). ``None`` therefore spans "nothing was
+          issued" and "issued, unconfirmable"; both mean no conclusion is available.
+          On the graceful path a caller-supplied transport reporting itself
+          disconnected is ``False``, not ``None``: the publishes were not issued at all, which is an outcome rather
+          than a missing confirmation. On that surface treat it as information rather
+          than a fault, because it may be a host stopping inside a reconnect window:
+          the host already knows its own link state, and draining before it closes the
+          client is its obligation either way. A host that must tell a transient from a
+          terminal failure reads its own connection, which this return cannot see.
+
+        A caller that wants to warn tests ``stop() is False``.
         """
         root = self.root()
         mqttc = root.mqttc
         if mqttc is None:
             _log_missing_client(f"reason=deviceStopNoMqttClient,id={self._id}", by_design=self._transport_free())
-            return
+            return None
         owned = root._owns_client and root._owned_client is not None
+        # Consumed here whatever branch runs, so a later stop() does not size itself
+        # from a backlog this one already dealt with.
+        queued = root._unflushed_clears
+        root._unflushed_clears = 0
+        result: Optional[bool] = None
         if root._deleted:
-            logger.info(f"reason=deviceStopDeletedTreeSilent,id={root._id}")
+            logger.info(f"reason=deviceStopDeletedTreeSilent,id={root._id},queuedClears={queued}")
             if owned and mqttc.is_connected():
                 # Nothing to announce, but delete()'s retained clears may still be in
                 # flight. Re-clearing the root's $state (a no-op deletion) is flushed,
                 # and with it everything queued before it, ahead of the disconnect.
                 state_topic = f"{root.homie_domain()}/{EBUS_HOMIE_VERSION_MAJOR}/{root._id}/$state"
-                root._owned_client.publish_and_flush(state_topic, "", qos=root._qos, retain=True, timeout=flush_timeout)
+                bound = flush_timeout if flush_timeout is not None else _derived_flush_timeout(queued, root._qos)
+                result = bool(
+                    root._owned_client.publish_and_flush(state_topic, "", qos=root._qos, retain=True, timeout=bound)
+                )
+                logger.info(f"reason=deviceStopDeletedTreeFlushed,id={root._id},flushed={result},timeout={bound}")
+            elif owned:
+                # The clears were published into the transport's hold and MqttClient.stop()
+                # is about to discard it, so they are definitively not on the broker
+                # (GH #125). delete() clears $state and $description whether or not they
+                # were ever published, so a deleted tree always has something that did not
+                # land.
+                logger.warning(f"reason=deviceStopClearsUnflushedLinkDown,id={root._id},queuedClears={queued}")
+                result = False
         elif not announce:
             logger.info(f"reason=deviceStopSilent,id={root._id}")
             if owned:
@@ -2685,6 +2809,16 @@ class Device:
             # Best-effort graceful $state=disconnected for the whole tree. The state
             # moves live inside this branch, so announce=False cannot overwrite a
             # $state a caller just declared.
+            announced = [device for device in root._tree_post_order() if device._state is not None]
+            failed_publish = False
+            # The root is flushed last, so its bound has to cover every descendant's
+            # $state ahead of it as well as any clears a child delete() left queued.
+            # A graceful stop of a large tree has the same backlog as a deleted one.
+            bound = (
+                flush_timeout
+                if flush_timeout is not None
+                else _derived_flush_timeout(queued + len(announced) - 1, root._qos)
+            )
             for device in root._tree_post_order():
                 if device._state is None:
                     # Never announced: a `disconnected` would create it bare.
@@ -2695,10 +2829,15 @@ class Device:
                     # publish_and_flush is bounded and returns False (never blocks or
                     # raises) when the broker is unreachable, so this cannot stall
                     # shutdown.
-                    flushed = root._owned_client.publish_and_flush(
-                        state_topic, DeviceState.DISCONNECTED.value, qos=root._qos, retain=True, timeout=flush_timeout
+                    flushed = bool(
+                        root._owned_client.publish_and_flush(
+                            state_topic, DeviceState.DISCONNECTED.value, qos=root._qos, retain=True, timeout=bound
+                        )
                     )
-                    logger.info(f"reason=deviceStopDisconnectedPublished,id={root._id},flushed={flushed}")
+                    result = flushed
+                    logger.info(
+                        f"reason=deviceStopDisconnectedPublished,id={root._id},flushed={flushed},timeout={bound}"
+                    )
                     continue
                 # A descendant, or any device on an injected transport: a plain
                 # retained publish. publish_and_flush is owned-only and off the
@@ -2707,15 +2846,27 @@ class Device:
                     mqttc.publish(state_topic, DeviceState.DISCONNECTED.value, retain=True, qos=root._qos)
                 except Exception as e:
                     logger.warning(f"reason=deviceStopDisconnectedPublishFailed,id={device._id},e={e}")
+                    # This device's final state never reached the transport, and the
+                    # clean disconnect below suppresses the will, so nothing corrects
+                    # the stale `ready`. The root's own flush cannot speak for it.
+                    failed_publish = True
                     continue
                 if device is root:
                     logger.info(f"reason=deviceStopDisconnectedPublishedInjected,id={root._id}")
+            if failed_publish:
+                result = False
         else:
             logger.info(f"reason=deviceStopBrokerUnreachable,id={root._id}")
+            if any(device._state is not None for device in root._tree_post_order()):
+                # Every announced device's `disconnected` was skipped, so the tree is
+                # left reading `ready` on the broker until the will or a restart
+                # corrects it. Nothing to confirm is a different answer from that.
+                result = False
         if owned:
             root._owned_client.stop(timeout=stop_timeout)
         root.mqttc = None
         root._owned_client = None
+        return result
 
     def _tree_post_order(self) -> List["Device"]:
         """This device and every descendant, each device after all of its descendants."""
@@ -2732,7 +2883,7 @@ class Device:
             ordered.extend(child._tree_pre_order())
         return ordered
 
-    def declare_lost(self, *, flush_timeout: float = 1.0) -> bool:
+    def declare_lost(self, *, flush_timeout: Optional[float] = None) -> bool:
         """Declare this device tree dead: move the ROOT to ``$state=lost`` and publish it.
 
         The third teardown, alongside graceful shutdown (``stop()``, which announces
@@ -2754,7 +2905,16 @@ class Device:
         silently republishes ``ready`` over it. For the same reason a reconnect after
         this re-asserts ``lost`` until something sets the device back.
 
-        Owned client: the publish is flushed, bounded by ``flush_timeout``. Injected
+        Owned client: the publish is flushed, bounded by ``flush_timeout``, which
+        defaults to ``None`` and is then SIZED the way ``stop()``'s is, from the
+        retained clears published since the last confirmed flush. The flush waits on
+        this one message's own ack and reaches the broker only behind everything
+        already queued, so a flat bound loses the ``lost`` whenever the tree has a
+        backlog: an ordinary panel's first tick leaves hundreds of messages ahead of
+        it. That matters more here than on the ``stop()`` path, because a caller that
+        follows this with a clean disconnect has no will to fall back on, so an
+        expired flush leaves the tree claiming ``ready`` rather than merely stale
+        (GH #124). A float overrides it. Injected
         client (bring-your-own-transport): the message is handed to the caller's loop
         with no flush, since ``publish_and_flush`` is owned-only and off the
         ``MqttDeviceTransport`` surface, so draining it before closing the client is
@@ -2790,10 +2950,19 @@ class Device:
         # MqttClient (driven by asyncio_driver), and publish_and_flush/stop must not be
         # called on a client the SDK does not own.
         if root._owns_client and root._owned_client is not None:
-            flushed = root._owned_client.publish_and_flush(
-                state_topic, DeviceState.LOST.value, qos=root._qos, retain=True, timeout=flush_timeout
+            bound = (
+                flush_timeout
+                if flush_timeout is not None
+                else _derived_flush_timeout(root._unflushed_clears, root._qos)
             )
-            logger.info(f"reason=deviceDeclareLostPublished,id={root._id},flushed={flushed}")
+            flushed = root._owned_client.publish_and_flush(
+                state_topic, DeviceState.LOST.value, qos=root._qos, retain=True, timeout=bound
+            )
+            if flushed:
+                # A confirmed flush means everything queued ahead of it went too, so a
+                # later stop() must not size itself from a backlog that has landed.
+                root._unflushed_clears = 0
+            logger.info(f"reason=deviceDeclareLostPublished,id={root._id},flushed={flushed},timeout={bound}")
         else:
             mqttc.publish(state_topic, DeviceState.LOST.value, retain=True, qos=root._qos)
             logger.info(f"reason=deviceDeclareLostPublishedInjected,id={root._id}")
@@ -2952,7 +3121,7 @@ class Device:
         logger.info(f"reason=deviceDeletedNode,deviceId={self._id},nodeId={node_id}")
         return True
 
-    def delete_all_from_mqtt(self) -> None:
+    def delete_all_from_mqtt(self) -> int:
         """
         Clear this device's retained property values, alerts and $description from the broker.
 
@@ -2969,6 +3138,12 @@ class Device:
             a restart.
 
         Does NOT republish anything and does NOT publish node descriptions.
+
+        Returns the number of retained clears it published. Each is also tallied on
+        the root for ``stop()``'s flush bound, at the publish site, so calling this
+        directly contributes to that bound without the caller touching anything
+        private. A clear that published nothing (no client, a raising transport, or an
+        event property, which has no retained topic) is neither counted nor tallied.
         """
         logger.info(f"reason=deviceDeleteAllFromMqtt,deviceId={self._id}")
 
@@ -2977,7 +3152,9 @@ class Device:
             _log_missing_client(
                 f"reason=deviceDeleteAllFromMqttNoMqttClient,deviceId={self._id}", by_design=self._transport_free()
             )
-            return
+            return 0
+
+        cleared = 0
 
         base_topic = f"{self.homie_domain()}/{EBUS_HOMIE_VERSION_MAJOR}/{self._id}"
 
@@ -3006,6 +3183,8 @@ class Device:
                             # hasattr-guarded to match the duck-typed reads above.
                             if hasattr(prop, "invalidate_publish_cache"):
                                 prop.invalidate_publish_cache()
+                            cleared += 1
+                            self.root()._unflushed_clears += 1
                             logger.debug("reason=deviceClearedProperty...")
                         except Exception:
                             logger.warning("reason=deviceClearPropertyFailed...")
@@ -3015,6 +3194,8 @@ class Device:
         try:
             mqttc.publish(description_topic, "", retain=True, qos=self._qos)
             self.invalidate_description_cache()
+            cleared += 1
+            self.root()._unflushed_clears += 1
             logger.info(f"reason=deviceClearedDescription,deviceId={self._id},topic={description_topic}")
         except Exception as e:
             logger.warning(f"reason=deviceClearDescriptionFailed,deviceId={self._id},error={e}")
@@ -3022,12 +3203,14 @@ class Device:
         # Step 3: Clear raised alerts; a removed device leaves no topics behind
         # (convention.md:289).
         for alert_id in list(self._alerts):
-            self.clear_alert(alert_id)
+            if self.clear_alert(alert_id):
+                cleared += 1
 
         # Step 4: Clear internal tracking (no publishing happens here)
         self._nodes.clear()
 
-        logger.info(f"reason=deviceDeleteAllFromMqttComplete,deviceId={self._id}")
+        logger.info(f"reason=deviceDeleteAllFromMqttComplete,deviceId={self._id},cleared={cleared}")
+        return cleared
 
     def delete(self) -> None:
         """
@@ -3113,6 +3296,7 @@ class Device:
             if topic_path == f"{self.homie_domain()}/{EBUS_HOMIE_VERSION_MAJOR}/{self._id}/$description":
                 # The broker no longer holds the document the hash describes.
                 self.invalidate_description_cache()
+            self.root()._unflushed_clears += 1
             return True
         except Exception as e:
             logger.warning(f"reason=deviceClearTopicException,topic={topic_path},e={e}")
@@ -3442,6 +3626,7 @@ class Device:
             return False
         try:
             mqttc.publish(self._alert_topic(alert_id), "", retain=True, qos=self._qos)
+            self.root()._unflushed_clears += 1
             return True
         except Exception as e:
             logger.warning(f"reason=deviceClearAlertException,id={self._id},alertId={alert_id},e={e}")
