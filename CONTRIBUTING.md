@@ -46,6 +46,18 @@ Pull requests are welcome.
 
 Releases to PyPI are automated via the [`Publish to PyPI`](.github/workflows/publish.yml) GitHub Actions workflow, which runs on `v*` git tags using PyPI [trusted publishing](https://docs.pypi.org/trusted-publishers/). Contributors don't need to do anything special: once a maintainer tags `vX.Y.Z`, the workflow tests, publishes to PyPI, and creates a GitHub Release using that version's `CHANGELOG.md` section as the notes.
 
+## Depending on this SDK
+
+**A library that sits on `ebus-sdk` should declare a floor and no ceiling.** A ceiling in a library propagates to every application that consumes it, so the application cannot take a new SDK release until the library re-releases, however compatible it would have been. A ceiling on a leaf application propagates to nothing, which is why it is harmless there and costly one layer up.
+
+A conventional cap, added because 0.x minors may break rather than because an incompatibility was recorded, is the expensive kind: it blocks on a release that has not been tested against rather than on one known to be bad.
+
+**An application should declare a floor and pin exactly in its lock file.** That is what defends a deployment against a breaking minor. Metadata cannot, because resolving it is the consumer's problem rather than the publisher's.
+
+This SDK does the same for its own transport dependency, `ebus-mqtt-client`: floor only, raised release by release as a new behavior becomes load-bearing, with the reason recorded beside the specifier in `pyproject.toml`. Copy that rather than the cap.
+
+Two consequences worth stating, since the alternative is relying on a cap that does not actually read the changelog for you. `ebus-sdk` is 0.x on SemVer, so a minor release is allowed to break API, and several have; the CHANGELOG marks what broke and for which role, producer or consumer. And a consumer should not declare `ebus-mqtt-client` itself: this SDK declares it and does not import paho directly, so a sibling floor is a second place to forget to raise.
+
 ## Code of conduct
 
 Be respectful and constructive. We appreciate everyone who takes the time to file an issue, start a discussion, or send a pull request.
