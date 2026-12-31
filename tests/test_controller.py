@@ -2455,6 +2455,38 @@ class TestClearedDescription:
             ctrl._on_description_message("kid", _topic("kid", "$description"), b"{not json")
         assert "reason=descriptionParseError,deviceID=kid" in caplog.text
 
+    def test_non_utf8_description_is_dropped_without_raising(self, caplog):
+        """The fourth inbound handler. 0.28.0's UTF-8 guard covered $state, property
+        values and $target; $description decoded unguarded, so a non-UTF-8 retained
+        document raised UnicodeDecodeError inside the handler. The transport caught it
+        and logged a traceback, which is the cost #123 was filed over."""
+        ctrl = self._ready_child()
+        before = ctrl.devices["kid"].description
+        received = []
+        ctrl.set_on_description_received_callback(lambda d: received.append(d.device_id))
+
+        with caplog.at_level("WARNING", logger="homie"):
+            ctrl._on_description_message("kid", _topic("kid", "$description"), b"\xff\xfe")
+
+        assert "reason=payloadNotUtf8" in caplog.text
+        # Not mistaken for a clear, and the previous document is untouched.
+        assert "reason=descriptionCleared" not in caplog.text
+        assert ctrl.devices["kid"].description == before
+        assert received == []
+
+    def test_non_utf8_description_still_frees_the_slot_of_a_device_awaiting_its_marker(self):
+        """Same placement rule as the clear: the guard sits after the marker block, so a
+        device waiting for its marker gives up its batch slot either way."""
+        ctrl, client = _make_paced_controller(subscription_batch_size=1)
+        _announce_root(ctrl, ["a", "b"])
+        for child in ("a", "b"):
+            _deliver_attributes(ctrl, child)
+        assert _property_subscribed(client) == ["panel-1", "a"]
+
+        ctrl._on_description_message("a", _topic("a", "$description"), b"\xff\xfe")
+
+        assert _property_subscribed(client) == ["panel-1", "a", "b"]
+
     def test_clear_still_frees_the_slot_of_a_device_awaiting_its_marker(self):
         ctrl, client = _make_paced_controller(subscription_batch_size=1)
         _announce_root(ctrl, ["a", "b"])
