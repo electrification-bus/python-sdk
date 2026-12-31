@@ -2300,6 +2300,30 @@ class Device:
         async_loop: Optional[asyncio.AbstractEventLoop] = None,
         on_disconnect: Optional[Callable[[bool], None]] = None,
     ):
+        """Build a root device with its own broker connection, or a child of one.
+
+        At most one of ``mqtt_cfg`` and ``mqttc`` names a root's connection, and a
+        child takes neither: it shares its root's. ``mqtt_cfg`` has the SDK build and
+        own the client. ``mqttc`` injects one whose lifecycle stays the caller's, and
+        the SDK then never starts it, stops it, or registers anything on it.
+
+        An injected client therefore leaves TWO Homie-correctness duties with the
+        caller, because the SDK can only discharge them through its own connect path:
+
+        * Republish the whole tree on every successful broker connection, by wiring
+          ``refresh_tree()`` to the client's on-connect callback (it defaults to
+          ``force=True`` so it can be wired in bare). eBus framework requirement 15
+          makes this a MUST, and on every connection rather than the first: retained
+          messages belong to the broker rather than to the MQTT session, so a broker
+          that comes back without its retained store holds no devices at all, and a
+          device that does not republish is absent from the bus with nothing to
+          return it.
+        * Set the Last Will, from ``will()``, so an unclean disconnect leaves
+          ``$state=lost`` rather than a stale ``ready``.
+
+        Anything that re-exposes ``mqttc`` through a constructor of its own carries
+        both obligations across that boundary with it.
+        """
         # Root vs. child invariants — mutually exclusive. Test presence by identity
         # (is not None) throughout: mqtt_cfg={} is a real "connect on defaults" value
         # a child must still be refused, not silently dropped by a truthiness check.
