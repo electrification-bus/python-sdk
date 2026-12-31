@@ -4,6 +4,14 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- `Device.start_mqtt_client()` and `Property.start_mqtt_client()` call the transport's `start()` unconditionally instead of testing `is_running` first. The guard was a check-then-act with no synchronization, so two callers reaching it together produced the duplicate `start()` that `ebus-mqtt-client` 0.9.0 mishandled: it read paho's `MQTT_ERR_INVAL` for an already-running loop as the orphaned loop a timed-out `stop()` leaves, cleared `is_running`, discarded the hold, and dropped every later publish on a link that was still up with `is_connected()` still returning True, with no self-healing. The transport fixed that in 0.10.0, where a duplicate `start()` is a no-op, so the guard was redundant as well as racy and idempotency now belongs where it can be made atomic ([ebus-mqtt-client#32](https://github.com/electrification-bus/ebus-mqtt-client/pull/32)).
+
+### Changed
+
+- Requires `ebus-mqtt-client>=0.10.0`, for the duplicate-`start()` fix above. That release also changes `start(blocking=True)` to run paho's loop on a background thread rather than the calling thread, which moves callbacks in that mode onto paho's network thread; the SDK's owned path always calls `start()` with no arguments and is unaffected, but a bring-your-own-transport host using blocking mode should read that release's "Threads and callbacks" section. Its `publish()` and `publish_and_flush()` now annotate `data` as what they always accepted rather than `str` alone, which the SDK never worked around.
+
 ## [0.29.0] — 2026-12-31
 
 Teardown waits for what it published to reach the broker, and says whether it got there. Requires `ebus-mqtt-client>=0.9.0`.

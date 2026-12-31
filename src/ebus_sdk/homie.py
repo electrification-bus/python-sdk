@@ -1395,8 +1395,10 @@ class Property:
         if root is None or not root._owns_client or root._owned_client is None:
             return
         try:
-            if not root._owned_client.is_running:
-                root._owned_client.start()
+            # Unconditional: ebus-mqtt-client makes a duplicate start() a no-op, where a
+            # check-then-act guard here raced two callers into the pair that used to
+            # disable a healthy client (ebus-mqtt-client 0.10.0).
+            root._owned_client.start()
         except Exception as e:
             logger.warning(f"reason=propertyStartMqttClientException,e={e}")
 
@@ -2620,7 +2622,10 @@ class Device:
             return
         # Owned path: start via the concrete handle (start() is owned-only, off the
         # MqttDeviceTransport surface). _owned_client is set whenever _owns_client is True.
-        if root._owned_client is not None and not root._owned_client.is_running:
+        # Unconditional for the same reason as Property.start_mqtt_client: a duplicate
+        # start() is a no-op in the transport, and testing is_running first raced two
+        # callers into the pair that used to disable a healthy client.
+        if root._owned_client is not None:
             root._owned_client.start()
 
     def is_connected(self) -> bool:
