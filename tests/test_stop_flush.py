@@ -317,3 +317,19 @@ def test_declare_lost_still_returns_whether_the_state_moved():
     client.stall()
     assert device.declare_lost() is True  # undrained, but the state moved
     assert device.declare_lost() is False  # already lost
+
+
+def test_a_duplicate_start_is_safe():
+    """start_mqtt_client() is unconditional: the transport makes a second start() a
+    no-op, where testing is_running first raced two callers into the pair that used to
+    disable a healthy connected client."""
+    client = _DrainingClient()
+    device = _tree(client)
+    device.start_mqtt_client()
+    device.start_mqtt_client()
+    assert device.is_connected()
+    # Still publishes after the duplicate start, which is what the transport bug broke.
+    node = device.get_node("n")
+    node.add_property(Property(id="after", value=7, datatype=PropertyDatatype.INTEGER))
+    client.land_everything_queued()
+    assert client.retained["ebus/5/root/n/after"] == "7"

@@ -30,7 +30,14 @@ classifiers = [
 dependencies = [
     # MQTT transport lives in ebus-mqtt-client, which pins paho-mqtt; the SDK
     # does not import paho directly, so paho is a transitive dependency (not
-    # declared here). Floor 0.9.0: wait_until_drained() is a bounded barrier for
+    # declared here). Floor 0.10.0: a duplicate start() is a no-op. Before it, paho's
+    # MQTT_ERR_INVAL for an already-running loop was read as the orphaned loop a
+    # timed-out stop() leaves, so a second start() on a healthy connected client
+    # disabled it: is_running went False, the hold was discarded, and every later
+    # publish was dropped on a link that was still up with is_connected() still True.
+    # start_mqtt_client() guarded with a check-then-act on is_running, which raced two
+    # callers into exactly that pair; the guard is gone and the transport owns
+    # idempotency. Earlier floors, still relied on: 0.9.0: wait_until_drained() is a bounded barrier for
     # everything already published, which is what Device.stop() and declare_lost()
     # wait on. It replaced a heuristic here that sized a flush from a tally of
     # retractions times paho's in-flight window: that could only ever be a proxy,
@@ -75,7 +82,7 @@ dependencies = [
     # on_disconnect_callback the disconnect hook adopts (SDK-al5); 0.1.8 added the
     # connect_async construction the resilient-connect behavior relies on (older
     # clients raised ConnectionRefusedError on a down broker).
-    "ebus-mqtt-client>=0.9.0",
+    "ebus-mqtt-client>=0.10.0",
 ]
 
 [project.optional-dependencies]
