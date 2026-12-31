@@ -5166,6 +5166,11 @@ class Controller:
                 device.last_seen = time.time()
                 return
 
+        # A cleared retained topic, not a document: the empty $state removes the device.
+        if not payload_str:
+            logger.debug(f"reason=descriptionCleared,deviceID={device_id}")
+            return
+
         device.update_description(payload_str)
 
         # A device holding a slot owes what its new description declares.

@@ -2422,6 +2422,51 @@ class TestRemovedTreeDeviceReturns:
         assert root_props <= _final_subscriptions(client)
 
 
+class TestClearedDescription:
+    """An empty retained $description is a clear, not a malformed document (GH #123)."""
+
+    def _ready_child(self):
+        ctrl, _ = _make_paced_controller()
+        _announce_root(ctrl, ["kid"])
+        _deliver(ctrl, "kid")
+        assert ctrl.devices["kid"].description is not None
+        return ctrl
+
+    def test_removal_that_clears_description_first_logs_no_error(self, caplog):
+        ctrl = self._ready_child()
+        received, removed = [], []
+        ctrl.set_on_description_received_callback(lambda d: received.append(d.device_id))
+        ctrl.set_on_device_removed_callback(lambda d: removed.append(d.device_id))
+
+        with caplog.at_level("DEBUG", logger="homie"):
+            ctrl._on_description_message("kid", _topic("kid", "$description"), b"")
+            assert removed == []
+            _push_state(ctrl, "kid", "")
+
+        assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == []
+        assert "reason=descriptionCleared,deviceID=kid" in caplog.text
+        assert received == []
+        assert removed == ["kid"]
+        assert "kid" not in ctrl.devices
+
+    def test_malformed_description_is_still_an_error(self, caplog):
+        ctrl = self._ready_child()
+        with caplog.at_level("ERROR", logger="homie"):
+            ctrl._on_description_message("kid", _topic("kid", "$description"), b"{not json")
+        assert "reason=descriptionParseError,deviceID=kid" in caplog.text
+
+    def test_clear_still_frees_the_slot_of_a_device_awaiting_its_marker(self):
+        ctrl, client = _make_paced_controller(subscription_batch_size=1)
+        _announce_root(ctrl, ["a", "b"])
+        for child in ("a", "b"):
+            _deliver_attributes(ctrl, child)
+        assert _property_subscribed(client) == ["panel-1", "a"]
+
+        ctrl._on_description_message("a", _topic("a", "$description"), b"")
+
+        assert _property_subscribed(client) == ["panel-1", "a", "b"]
+
+
 class TestReconnectPacing:
     """An owned client drops device filters while down so the reconnect replay is paced (GH #97)."""
 
