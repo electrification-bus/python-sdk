@@ -338,6 +338,7 @@ src/ebus_sdk/
 ├── adapter.py      # Proxy/adapter helpers that mirror the model onto Homie
 ├── declaration.py  # Declarative PropertySpec + build_from_declarations + resolve
 ├── topology.py     # Consumer-side site-topology assembler (SiteTopology)
+├── testing.py      # Broker-free RecordingTransport + pytest fixture
 └── ha/             # Home Assistant MQTT discovery interop (parse in, emit out)
 ```
 
@@ -403,6 +404,40 @@ Home Assistant MQTT discovery interop, both directions (see [`doc/ha-mqtt-discov
 - **Emit (eBus -> HA)** - `homie_description_to_ha` / `homie_device_to_ha` / `to_config` serialize a Homie device into HA discovery config; `ebus_default_override` adds eBus-capability-aware metadata; a typed `default_entity_id` on a component preserves an entity's id (and its recorded history) when the bridge replaces an existing HA integration
 - **HaDiscoveryBridge** - controller-role runtime that discovers eBus devices and publishes/clears their HA discovery topics, with per-device mapping and graceful `stop()` vs permanent `clear_all()`
 - **Loop avoidance** - `is_ebus_sdk_origin` (origin self-echo) and the `energy.ebus.imported` extension + `imported-from` attribute (`is_imported` / `imported_source`) to prevent a HA <-> eBus round-trip echo
+
+## Testing against the SDK
+
+`ebus_sdk.testing.RecordingTransport` is a broker-free transport to inject in place of an MQTT client, so a device or controller can be tested with no broker and no mock.
+
+```python
+from ebus_sdk import Device, Node, Property, PropertyDatatype
+from ebus_sdk.testing import RecordingTransport
+
+transport = RecordingTransport()
+device = Device(id="dev", mqttc=transport)
+with device.state_transition():
+    node = Node(id="n")
+    device.add_node(node)
+    node.add_property(Property(id="p", datatype=PropertyDatatype.INTEGER))
+
+node.properties()["p"].set_value(42)
+assert transport.retained["ebus/5/dev/n/p"] == "42"
+
+node.properties()["p"].set_value(None)
+assert "ebus/5/dev/n/p" not in transport.retained   # a retained value is retracted
+```
+
+`retained` is what a broker would hold, honoring the zero-length-payload retraction; `published` is the ordered log including non-retained events; `deliver()` feeds an inbound message to whichever subscription matches, wildcards included. Anything the SDK never calls on an injected transport, such as `stop()` or `publish_and_flush()`, raises `AttributeError` with the reason rather than being silently accepted as a `MagicMock` would.
+
+For the pytest fixture, import it into a `conftest.py`:
+
+```python
+from ebus_sdk.testing import recording_transport  # noqa: F401
+```
+
+It is not registered as a plugin, so it stays out of the fixture namespace of projects that merely depend on the SDK. The SDK does not depend on pytest.
+
+`Device.stop()`, `declare_lost()` and the flush barrier resolve on the client the SDK builds rather than on an injected transport, so testing a teardown needs a double at the client or paho level instead.
 
 ## Examples
 

@@ -4,6 +4,10 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `ebus_sdk.testing`, a broker-free transport to test a device or controller against, plus a `recording_transport` pytest fixture. Every consumer testing a device-role `Device` without a broker hand-rolls a harness and they get the same things wrong: that a zero-length retained payload RETRACTS a topic rather than storing an empty one, that `is_running` is lifecycle rather than link state (a fake tracking the link in both closes the publish gate for a whole outage), and that a `MagicMock` answers every attribute, so an accidental `stop()` or `publish_and_flush()` on an injected client passes silently. `RecordingTransport` satisfies both role protocols, models the retained store, keeps an ordered publish log, and raises `AttributeError` with the reason on anything the SDK provably never calls on an injected transport. It does not cover `stop()`, `declare_lost()` or the flush barrier, which resolve on the client the SDK builds; a double for those belongs with the transport package. The SDK does not depend on pytest: the fixture decoration is conditional, and `ebus_sdk.testing` is not imported from the package root ([#142](https://github.com/electrification-bus/python-sdk/issues/142)).
+
 ### Removed
 
 - `Device._description_content_hash`, the deprecated alias 0.32.0 kept for `rust-sdk`'s vector generator. That generator now calls the public `description_content_hash()`, and no reference to the private name remains in any eBus repository. The SDK's own three internal callers moved to the public function too, so the name is gone rather than merely unexported ([#142](https://github.com/electrification-bus/python-sdk/issues/142)).

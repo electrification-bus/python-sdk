@@ -2726,7 +2726,11 @@ class TestMqttDeviceTransportProtocol:
     def test_a_minimal_client_is_a_valid_device_transport(self):
         """publish / subscribe / is_connected / is_running is the whole injected-Device
         contract. Deliberately no start / stop / publish_and_flush: the SDK never calls
-        those on an injected client, so a minimal client that lacks them still works."""
+        those on an injected client, so a minimal client that lacks them still works.
+
+        Hand-written rather than ``ebus_sdk.testing.RecordingTransport`` on purpose: what
+        this asserts is the MINIMUM surface, and the export carries test-facing helpers
+        beyond it. Substituting it would test the double instead of the contract."""
         from ebus_sdk import MqttDeviceTransport
 
         class Minimal:
@@ -2751,27 +2755,13 @@ class TestMqttDeviceTransportProtocol:
         """The teardown additions must not widen the injected surface (#46).
 
         A bare MagicMock answers any attribute, so an accidental publish_and_flush()
-        or stop() on an injected client passes silently there. This stub does not.
+        or stop() on an injected client passes silently there. RecordingTransport RAISES
+        on both, so this assertion is active rather than resting on their absence.
         """
         from ebus_sdk import MqttDeviceTransport
+        from ebus_sdk.testing import RecordingTransport
 
-        class Minimal:
-            is_running = True
-
-            def __init__(self):
-                self.published = []
-
-            def publish(self, topic, data, qos=1, retain=False):
-                self.published.append((topic, data, retain))
-                return None
-
-            def subscribe(self, sub, param, qos=1):
-                return None
-
-            def is_connected(self):
-                return True
-
-        client = Minimal()
+        client = RecordingTransport()
         assert isinstance(client, MqttDeviceTransport)
         device = Device(id="panel-1", type="dev.test", mqttc=client)
 
@@ -2779,10 +2769,8 @@ class TestMqttDeviceTransportProtocol:
         device.stop(announce=False)  # must not reach stop()
 
         assert (
-            f"{EBUS_HOMIE_DOMAIN}/{EBUS_HOMIE_VERSION_MAJOR}/panel-1/$state",
-            DeviceState.LOST.value,
-            True,
-        ) in client.published
+            client.retained[f"{EBUS_HOMIE_DOMAIN}/{EBUS_HOMIE_VERSION_MAJOR}/panel-1/$state"] == DeviceState.LOST.value
+        )
 
     def test_owned_client_handle_is_none_when_injected(self):
         client = _mock_mqtt_client()
