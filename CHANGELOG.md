@@ -4,6 +4,11 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- A raise now names what a legal value would be, not only which rule was broken. `reason=` identifies the rule, and a reader who does not already know that rule could not tell from the message what a correct value looks like. `propertyDatatypeUnknown` now carries the nine legal datatypes, an invalid id and an invalid domain carry the allowed pattern as `allowed=`, `propertyEnumFormatDuplicate` names which values duplicate, and `propertyEnumFormatEmptyValue` names the empty members' positions. Each allowed set is DERIVED from the object the check consults (`PropertyDatatype`, `_COLOR_FORMATS`, the compiled id pattern) rather than written out: `hint=allowed: rgb, hsv, xyz` was a hand-written copy of `_COLOR_FORMATS` that would have gone stale the first time that set changed, with nothing to catch it. Reason codes are unchanged, so a consumer comparing against `property_description_problem()` or `homie_id_problem()` is unaffected. Raised by the `ebus-devicekit` session from the position of reading these errors ([#146](https://github.com/electrification-bus/python-sdk/issues/146)).
+- A `$format` in an error message is now quoted and the list-valued fields are bracketed. These messages are comma-separated `key=value` fields and an enum format contains commas, so a bare `format=a,,b` ran into whatever followed it ([#146](https://github.com/electrification-bus/python-sdk/issues/146)).
+
 ## [0.32.0] — 2027-01-01
 
 ### Added

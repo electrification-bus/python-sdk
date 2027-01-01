@@ -1306,3 +1306,70 @@ class TestSupportsTargetIsInert:
             _send(prop, "5")
         stub.assert_not_called()
         assert received == ["5"]
+
+
+class TestRaisesNameTheLegalValue:
+    """A raise names the rule AND what a legal value is (GH #146)."""
+
+    def test_an_unknown_datatype_names_the_legal_ones(self):
+        """Derived from PropertyDatatype, so a new datatype appears without an edit."""
+        with pytest.raises(ValueError) as exc:
+            Property(id="p", datatype="bogus")
+        for datatype in PropertyDatatype:
+            assert datatype.value in str(exc.value)
+
+    def test_the_color_hint_is_derived_not_restated(self):
+        """`allowed: rgb, hsv, xyz` was a hand-written copy of _COLOR_FORMATS, which goes
+        stale the first time that set changes."""
+        from ebus_sdk.homie import _COLOR_FORMATS
+
+        with pytest.raises(ValueError) as exc:
+            Property(id="p", datatype=PropertyDatatype.COLOR, format="rgb,cmyk")
+        for fmt in _COLOR_FORMATS:
+            assert fmt in str(exc.value)
+
+    def test_an_invalid_id_names_the_allowed_pattern(self):
+        from ebus_sdk.homie import _HOMIE_ID
+
+        with pytest.raises(ValueError) as exc:
+            Property(id="Bad_Id", datatype=PropertyDatatype.STRING)
+        assert f"allowed={_HOMIE_ID.pattern}" in str(exc.value)
+
+    def test_an_id_rejected_for_another_reason_names_no_pattern(self):
+        """An empty or $-prefixed id is not a charset problem, so the charset is noise."""
+        with pytest.raises(ValueError) as exc:
+            Property(id="$bad", datatype=PropertyDatatype.STRING)
+        assert "reservedDollar" in str(exc.value)
+        assert "allowed=" not in str(exc.value)
+
+    def test_a_duplicate_names_which_value_duplicates(self):
+        """Obvious at two values and not at forty, which is the case it exists for."""
+        with pytest.raises(ValueError) as exc:
+            Property(id="p", datatype=PropertyDatatype.ENUM, format="a,b,a,c,b")
+        assert "duplicated=['a', 'b']" in str(exc.value)
+
+    def test_an_empty_member_names_its_position(self):
+        with pytest.raises(ValueError) as exc:
+            Property(id="p", datatype=PropertyDatatype.ENUM, format="a,,b,")
+        assert "emptyAt=[2, 4]" in str(exc.value)
+
+    def test_a_comma_bearing_format_is_quoted(self):
+        """These messages are comma-separated fields and an enum format contains commas,
+        so a bare `format=a,,b` runs into whatever follows it."""
+        with pytest.raises(ValueError) as exc:
+            Property(id="p", datatype=PropertyDatatype.ENUM, format="a,,b")
+        assert "format='a,,b'" in str(exc.value)
+
+    def test_the_reason_codes_are_unchanged(self):
+        """The predicate is the contract consumers compare against; only the explanatory
+        fields moved."""
+        for datatype, fmt, problem in [
+            ("bogus", None, "propertyDatatypeUnknown"),
+            (PropertyDatatype.COLOR, "rgb,cmyk", "propertyColorFormatInvalid"),
+            (PropertyDatatype.ENUM, "a,a", "propertyEnumFormatDuplicate"),
+            (PropertyDatatype.ENUM, "a,,b", "propertyEnumFormatEmptyValue"),
+        ]:
+            assert property_description_problem(datatype, fmt) == problem
+            with pytest.raises(ValueError) as exc:
+                Property(id="p", datatype=datatype, format=fmt)
+            assert str(exc.value).split(",")[0] == f"reason={problem}"
