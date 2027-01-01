@@ -26,7 +26,7 @@ from functools import partial
 from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
 from .adapter import bind_property_to_homie
-from .homie import Device, PropertyDatatype, Unit, _check_property_description
+from .homie import Device, PropertyDatatype, Unit, _check_homie_id, _check_property_description
 from .property import GroupedPropertyDict
 from .property import Property as ObservableProperty
 
@@ -131,7 +131,12 @@ class PropertySpec:
             )
         # The Homie property this spec builds would raise the same ValueError, but
         # mid-materialization, after earlier nodes and model entries exist (#91).
+        #
+        # `prop_id` only, never `capability`: `node_id` is a caller-supplied callable
+        # mapping a capability to the Homie node id, so a capability is the
+        # declaration's vocabulary rather than necessarily a wire segment.
         if not self.internal_only:
+            _check_homie_id("property", self.prop_id)
             _check_property_description(self.prop_id, self.datatype, self.format, self.retained)
 
     @property
@@ -473,6 +478,13 @@ class DeviceSpec:
     device_type: Optional[str] = None
     name: Optional[str] = None
     on_created: Optional[Callable[[Device], None]] = None
+
+    def __post_init__(self) -> None:
+        # A literal id is refused at declaration time rather than mid-build. A callable
+        # is not: it resolves per instance and may legitimately return None to defer,
+        # so it is checked where it resolves, in Device's constructor.
+        if isinstance(self.device_id, str) and self.device_id:
+            _check_homie_id("device", self.device_id)
 
     def resolve_device_id(self) -> Optional[str]:
         """This device's id, or None while a late-bound id is still unresolved."""

@@ -424,13 +424,13 @@ def _states(client, device_id):
 
 
 def _invalid_input_warnings(caplog):
-    return [r for r in caplog.records if "next minor release" in r.getMessage()]
+    return [r for r in caplog.records if r.getMessage().startswith("reason=p")]
 
 
 class TestWarnInvalidOnce:
-    """The warn-one-release step of the #91 policy, for checks not yet raising."""
+    """Once per object and problem, for the checks that deliberately stay warnings."""
 
-    def test_once_per_owner_and_problem_with_the_hint(self, caplog):
+    def test_once_per_owner_and_problem(self, caplog):
         a, b = Device(id="a"), Device(id="b")
         with caplog.at_level(logging.WARNING, logger="homie"):
             _warn_invalid_once(a, "p1", "reason=p1,id=a")
@@ -438,8 +438,16 @@ class TestWarnInvalidOnce:
             _warn_invalid_once(a, "p2", "reason=p2,id=a")
             _warn_invalid_once(b, "p1", "reason=p1,id=b")
         messages = [r.getMessage() for r in _invalid_input_warnings(caplog)]
-        assert [m.split(",hint=")[0] for m in messages] == ["reason=p1,id=a", "reason=p2,id=a", "reason=p1,id=b"]
-        assert all(m.endswith("this will raise in the next minor release") for m in messages)
+        assert messages == ["reason=p1,id=a", "reason=p2,id=a", "reason=p1,id=b"]
+
+    def test_it_no_longer_promises_a_raise(self, caplog):
+        """The hint belonged to the categories that now raise. A duplicate node or
+        property id is deliberately a warning, since the convention sanctions
+        replacement, so it must not carry a promise nothing intends to keep."""
+        device = Device(id="a")
+        with caplog.at_level(logging.WARNING, logger="homie"):
+            _warn_invalid_once(device, "p1", "reason=p1,id=a")
+        assert "will raise" not in caplog.text
 
 
 class TestDescriptionVersion:

@@ -3,7 +3,6 @@
 Line numbers in docstrings refer to homieiot/convention@7edc221 convention.md.
 """
 
-import json
 import logging
 from unittest.mock import MagicMock, patch
 
@@ -77,45 +76,49 @@ class TestIdFormat:
             (None, "empty"),
         ],
     )
-    def test_property_id_warns(self, caplog, value, problem):
-        with caplog.at_level(logging.WARNING, logger="homie"):
+    def test_property_id_raises(self, value, problem):
+        with pytest.raises(ValueError, match=f"propertyIdInvalid.*problem={problem}"):
             Property(id=value, datatype=PropertyDatatype.INTEGER)
-        records = _warnings(caplog, "propertyIdInvalid")
-        assert len(records) == 1
-        assert f"problem={problem}" in records[0].getMessage()
 
-    def test_node_id_warns_for_both_constructor_forms(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="homie"):
+    def test_node_id_raises_for_both_constructor_forms(self):
+        with pytest.raises(ValueError, match="nodeIdInvalid"):
             Node(id="$target")
+        with pytest.raises(ValueError, match="nodeIdInvalid"):
             Node(from_dict={"id": "Meter_1"})
-        assert len(_warnings(caplog, "nodeIdInvalid")) == 2
 
-    def test_device_id_warns(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="homie"):
+    def test_device_id_raises(self):
+        with pytest.raises(ValueError, match="deviceIdInvalid"):
             Device(id="Panel_1")
-        assert len(_warnings(caplog, "deviceIdInvalid")) == 1
 
-    def test_invalid_ids_still_publish(self, caplog):
-        with caplog.at_level(logging.WARNING, logger="homie"):
-            root, client = _make_root("Root")
-            node = Node(id="Node_1")
-            root.add_node(node)
-            node.add_property(_int_property("Prop", 7))
-        assert f"{BASE}/Root/Node_1/Prop" in _topics(client)
-        description = json.loads(
-            [c.args[1] for c in client.publish.call_args_list if c.args[0] == f"{BASE}/Root/$description"][-1]
-        )
-        assert "Prop" in description["nodes"]["Node_1"]["properties"]
+    def test_a_refused_id_leaves_no_half_built_object(self):
+        """Checked before the first assignment in all three, so nothing is partially
+        initialized. Node validated at the END of its constructor until 0.31.0."""
+        for build in (
+            lambda: Property(id="Bad", datatype=PropertyDatatype.INTEGER),
+            lambda: Node(id="Bad"),
+            lambda: Node(from_dict={"id": "Bad"}),
+            lambda: Device(id="Bad"),
+        ):
+            try:
+                build()
+            except ValueError as e:
+                assert "IdInvalid" in str(e)
+            else:  # pragma: no cover - the raise is the behavior under test
+                raise AssertionError("expected ValueError")
 
-    def test_an_invalid_property_id_warns_once_across_republishes(self, caplog):
-        root, client = _make_root()
-        node = root.new_node("n")
+    def test_a_refused_child_is_not_attached(self):
+        root, _ = _make_root()
+        with pytest.raises(ValueError, match="deviceIdInvalid"):
+            Device(id="Kid_1", parent=root)
+        assert root.children_ids() == []
+
+    def test_sanitize_homie_id_is_the_escape(self):
+        """The documented route for an id derived from vendor data."""
+        root, client = _make_root(sanitize_homie_id("Root"))
+        node = Node(id=sanitize_homie_id("Node_1"))
         root.add_node(node)
-        with caplog.at_level(logging.WARNING, logger="homie"):
-            prop = node.add_property(_int_property("Bad"))
-            prop.set_value(2)
-            root.refresh_tree(force=True)
-        assert len(_warnings(caplog, "propertyIdInvalid")) == 1
+        node.add_property(_int_property(sanitize_homie_id("Prop"), 7))
+        assert f"{BASE}/root/node-1/prop" in _topics(client)
 
 
 class TestDuplicateNodeAndPropertyIds:
@@ -172,24 +175,21 @@ class TestDuplicateNodeAndPropertyIds:
 class TestDuplicateDeviceIdsInTree:
     """:194: device ids are unique; the ancestor and sibling cases already raise."""
 
-    def test_the_same_id_on_two_branches_warns_once_and_still_publishes(self, caplog):
-        root, client = _make_root()
+    def test_the_same_id_on_two_branches_is_refused(self):
+        """A device's base topic comes from its id alone, so two live devices under one
+        id have no correct reading. Refused, not warned about, from 0.31.0. Unlike the
+        warning it replaces, this fires on every attempt rather than once per root."""
+        root, _ = _make_root()
         a = Device(id="a", parent=root)
         b = Device(id="b", parent=root)
         Device(id="x", parent=a)
-        with caplog.at_level(logging.WARNING, logger="homie"):
-            dup = Device(id="x", parent=b)
+        with pytest.raises(ValueError, match="deviceDuplicateIdInTree.*rootID=root"):
+            Device(id="x", parent=b)
+        with pytest.raises(ValueError, match="deviceDuplicateIdInTree"):
             Device(id="x", parent=Device(id="c", parent=root))
-        records = _warnings(caplog, "deviceDuplicateIdInTree")
-        assert len(records) == 1
-        assert "rootID=root" in records[0].getMessage()
-        assert dup in b.children()
-        client.publish.reset_mock()
-        with dup.state_transition():
-            pass
-        assert f"{BASE}/x/$state" in _topics(client)
+        assert b.children_ids() == []
 
-    def test_distinct_ids_do_not_warn(self, caplog):
+    def test_distinct_ids_are_accepted(self, caplog):
         root, _ = _make_root()
         with caplog.at_level(logging.WARNING, logger="homie"):
             a = Device(id="a", parent=root)
@@ -205,7 +205,7 @@ class TestDuplicateDeviceIdsInTree:
         with pytest.raises(ValueError):
             Device(id="root", parent=root.children()[0])
 
-    def test_a_deleted_device_id_can_be_reused_without_warning(self, caplog):
+    def test_a_deleted_device_id_can_be_reused(self, caplog):
         root, _ = _make_root()
         a = Device(id="a", parent=root)
         x = Device(id="x", parent=a)
@@ -220,11 +220,13 @@ class TestDuplicateDeviceIdsInTree:
 class TestHomieDomain:
     """:156: the homie-domain is a single segment."""
 
-    @pytest.mark.parametrize("domain", ["", "a/b", "a+", "#", "$sys"])
-    def test_an_invalid_domain_warns(self, caplog, domain):
-        with caplog.at_level(logging.WARNING, logger="homie"):
+    @pytest.mark.parametrize("domain", ["a/b", "a+", "#", "$sys", 5])
+    def test_an_unusable_domain_is_refused(self, domain):
+        """`/` changes the tree's topic depth, `+` and `#` make paho refuse the publish,
+        `$` is reserved, and a non-str reaches startswith. None of them is merely
+        irregular, so all are refused from 0.31.0."""
+        with pytest.raises(ValueError, match="deviceHomieDomainInvalid"):
             Device(id="d", homie_domain=domain)
-        assert len(_warnings(caplog, "deviceHomieDomainInvalid")) == 1
 
     @pytest.mark.parametrize("domain", [None, "ebus", "homie"])
     def test_a_valid_or_default_domain_does_not_warn(self, caplog, domain):
@@ -233,15 +235,24 @@ class TestHomieDomain:
         assert _warnings(caplog, "deviceHomieDomainInvalid") == []
 
     def test_an_empty_domain_still_falls_back_to_ebus(self, caplog):
+        """NOT refused: it publishes a wholly legal tree on the eBus domain, and "" is
+        what an unset environment variable or a cfg.get() default yields."""
         with caplog.at_level(logging.WARNING, logger="homie"):
             device = Device(id="d", homie_domain="")
         assert device.homie_domain() == EBUS_HOMIE_DOMAIN
+        assert _warnings(caplog, "deviceHomieDomainInvalid") == []
 
-    def test_a_multi_segment_domain_still_publishes(self, caplog):
+    @pytest.mark.parametrize("domain", ["Homie", "my_domain", "ebus.energy"])
+    def test_a_domain_outside_the_id_charset_still_only_warns(self, caplog, domain):
+        """#92 asks for a domain that is a single VALID segment, but 0.28.0 never warned
+        about the character set, so the policy's warn step has to ship before it raises.
+        Published as given meanwhile."""
         with caplog.at_level(logging.WARNING, logger="homie"):
-            _, client = _make_root("d", homie_domain="a/b")
-        assert len(_warnings(caplog, "deviceHomieDomainInvalid")) == 1
-        assert f"a/b/{EBUS_HOMIE_VERSION_MAJOR}/d/$state" in _topics(client)
+            _, client = _make_root("d", homie_domain=domain)
+        records = _warnings(caplog, "deviceHomieDomainInvalid")
+        assert len(records) == 1
+        assert "problem=invalidCharacter" in records[0].getMessage()
+        assert f"{domain}/{EBUS_HOMIE_VERSION_MAJOR}/d/$state" in _topics(client)
 
 
 class TestBroadcastSubtopic:
@@ -259,14 +270,34 @@ class TestBroadcastSubtopic:
         assert _warnings(caplog, "broadcastSubtopicInvalid") == []
 
     @pytest.mark.parametrize("subtopic", ["Alert", "security//alert", "a/", "$x", "a/+", "#", ""])
-    def test_an_invalid_subtopic_warns_once_and_is_still_sent(self, caplog, subtopic):
+    def test_an_invalid_subtopic_is_refused_and_not_sent(self, caplog, subtopic):
+        """Refused rather than raised: broadcast() reports its other two failures by
+        returning False, so a caller already handles that, and this is the consumer role
+        rather than the producer input #91's raise policy covers."""
         ctrl, client = self._controller()
         with caplog.at_level(logging.WARNING, logger="homie"):
-            assert ctrl.broadcast(subtopic, "m") is True
-            assert ctrl.broadcast(subtopic, "m") is True
-        assert len(_warnings(caplog, "broadcastSubtopicInvalid")) == 1
-        assert client.publish.call_count == 2
-        assert client.publish.call_args.args[0] == f"{BASE}/$broadcast/{subtopic}"
+            assert ctrl.broadcast(subtopic, "m") is False
+            assert ctrl.broadcast(subtopic, "m") is False
+        assert len(_warnings(caplog, "broadcastSubtopicInvalid")) == 2
+        client.publish.assert_not_called()
+
+    def test_a_refused_broadcast_does_not_promise_a_raise(self):
+        """The hint belonged to categories that now raise; this one deliberately does
+        not, so it must not inherit the promise."""
+        ctrl, _ = self._controller()
+        import logging as _logging
+
+        records = []
+        handler = _logging.Handler()
+        handler.emit = records.append
+        log = _logging.getLogger("homie")
+        log.addHandler(handler)
+        try:
+            ctrl.broadcast("Alert", "m")
+        finally:
+            log.removeHandler(handler)
+        assert any("broadcastSubtopicInvalid" in r.getMessage() for r in records)
+        assert not any("will raise" in r.getMessage() for r in records)
 
 
 class TestSanitizeHomieId:

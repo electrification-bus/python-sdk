@@ -104,15 +104,21 @@ def _log_missing_client(message: str, *, by_design: bool, level: int = logging.W
 def _warn_invalid_once(owner: Any, problem: str, message: str) -> None:
     """Warn about invalid producer input once per object and problem.
 
-    The policy for invalid producer input (#91): warn in this release, still
-    publish, and raise in the next minor release. Once per object keeps a tree
-    rebuilt on every reconnect from repeating itself.
+    Once per object keeps a tree rebuilt on every reconnect from repeating itself.
+
+    What reaches here still publishes. It no longer carries a hint promising a raise:
+    the categories #91's policy meant by that now raise (ids, a cross-branch duplicate
+    device id, an unusable ``homie_domain``), and what is left is deliberately a
+    warning. A duplicate node or property id replaces the existing object, which
+    convention.md:294/:326 sanctions, so refusing it would reject the re-declaration a
+    producer makes when its config changes. A ``homie_domain`` outside the id character
+    set is newly warned about here and is the one category still owed a raise.
     """
     warned = owner.__dict__.setdefault("_invalid_input_warned", set())
     if problem in warned:
         return
     warned.add(problem)
-    logger.warning(f"{message},hint=invalid Homie 5 input; this will raise in the next minor release")
+    logger.warning(message)
 
 
 # A topic level id: lowercase a-z, 0-9 and hyphen only (convention.md:39). `$` is
@@ -131,11 +137,19 @@ def _homie_id_problem(value: Any) -> Optional[str]:
     return None
 
 
-def _warn_invalid_id(owner: Any, kind: str, value: Any) -> None:
-    """Warn once when a device, node or property id is not a Homie topic id (:39, :41)."""
+def _check_homie_id(kind: str, value: Any) -> None:
+    """Raise when a device, node or property id is not a Homie topic id (:39, :41).
+
+    Warned about from 0.28.0 and raising from 0.31.0, per #91's policy. Every way an
+    invalid id failed was silent in a different direction, which is why a producer-side
+    warning was the wrong channel: a wildcard id was swallowed as a publish exception,
+    a `/` or `$` id was published and then dropped by a consumer's own topic parser,
+    and an empty node id left a ``$description`` naming a property whose topic never
+    existed. ``sanitize_homie_id()`` is the escape for an id derived from vendor data.
+    """
     problem = _homie_id_problem(value)
     if problem is not None:
-        _warn_invalid_once(owner, "idInvalid", f"reason={kind}IdInvalid,{kind}ID={value},problem={problem}")
+        raise ValueError(f"reason={kind}IdInvalid,{kind}ID={value},problem={problem}")
 
 
 # One-time warning when a `$format` JSONSchema is present but jsonschema is not.
@@ -1096,7 +1110,7 @@ class Property:
         _check_property_description(id, datatype, format, retained)
         # Regardless of how we got this info, construct it
         # AKA, the "business logic" of the constructor
-        _warn_invalid_id(self, "property", id)
+        _check_homie_id("property", id)
         self._id = id
         self._round = round_to
         self._value = value
@@ -1848,6 +1862,9 @@ class Node:
         These are mutually exclusive choices, if you specify from_dict, the parameters with are used
         """
         if from_dict:
+            # Checked before the first assignment, like Property's, so a refused id
+            # leaves no partially initialized Node behind.
+            _check_homie_id("node", from_dict.get("id", None))
             # Instantiating Node from dict
             self._id = from_dict.get("id", None)
             self._name = from_dict.get("name", self._id)
@@ -1855,6 +1872,7 @@ class Node:
             self._properties = from_dict.get("properties", {})
             self._device = from_dict.get("device", None)
         else:
+            _check_homie_id("node", id)
             self._id = id
             if name:
                 self._name = name
@@ -1863,7 +1881,6 @@ class Node:
             self._type = type
             self._properties = properties if properties is not None else {}
             self._device = device
-        _warn_invalid_id(self, "node", self._id)
 
     def as_dict(self) -> dict:
         returned_dict = {"id": self.id(), "name": self.name(), "type": self.type()}
@@ -1942,12 +1959,19 @@ class Node:
         # an existing id and a different $description still replaces the first; an
         # identical re-declaration is not a duplicate.
         existing = self._properties.get(property.id())
-        if existing is not None and existing is not property and existing.description() != property.description():
-            _warn_invalid_once(
-                self,
-                f"duplicateProperty:{property.id()}",
-                f"reason=nodeDuplicatePropertyId,nodeID={self._id},propertyID={property.id()}",
-            )
+        if existing is not None and existing is not property:
+            if existing.description() != property.description():
+                _warn_invalid_once(
+                    self,
+                    f"duplicateProperty:{property.id()}",
+                    f"reason=nodeDuplicatePropertyId,nodeID={self._id},propertyID={property.id()}",
+                )
+            # Detach the object being replaced, whether or not its $description differed.
+            # Without this both resolve the same topic and the displaced one is still a
+            # live writer: a set_value() on the caller's stale handle puts a payload on
+            # the wire that the property now owning the topic does not report. Detached,
+            # it cannot resolve a node id, so a publish is a logged no-op instead.
+            existing.set_node(None)
         self._properties.update({property.id(): property})
         with self.device()._reconfiguration():
             # force: announcing a property is a structural republish, so its value must
@@ -2383,21 +2407,39 @@ class Device:
             # documents). Accept it rather than raise, but warn: the caller must
             # register disconnect handling on their own client.
             logger.warning(f"reason=deviceInjectedClientOnDisconnectInert,id={id}")
+        _check_homie_id("device", id)
         self._id = id
         # Only a root carries the domain; descendants read the root's via
         # homie_domain(). Defaults to the eBus domain, so a publisher that never
         # mentions it is unaffected.
         self._homie_domain = (homie_domain or EBUS_HOMIE_DOMAIN) if parent is None else None
-        _warn_invalid_id(self, "device", id)
         # The domain is a single topic segment (convention.md:157) that the `+`
-        # discovery wildcard can match, so it may not start with '$' (:161). ""
-        # still falls back to the eBus domain; anything else is published as given.
-        if homie_domain is not None and (
-            homie_domain == "" or homie_domain.startswith("$") or any(c in homie_domain for c in "/+#")
-        ):
-            _warn_invalid_once(
-                self, "homieDomainInvalid", f"reason=deviceHomieDomainInvalid,id={id},domain={homie_domain}"
-            )
+        # discovery wildcard can match, so it may not start with '$' (:161).
+        #
+        # "" is NOT refused: it falls back to the eBus domain and publishes a wholly
+        # legal tree, and it is what an unset environment variable or a cfg.get()
+        # default yields, so raising on it would crash a correct publisher for no
+        # conformance gain. Every other form here is unusable rather than merely
+        # irregular: `/` changes the tree's topic depth so a consumer's parser drops
+        # it, `+` and `#` make paho refuse the publish outright, and a non-str reaches
+        # startswith and raises something less useful than this.
+        if homie_domain is not None and homie_domain != "":
+            if not isinstance(homie_domain, str):
+                raise ValueError(f"reason=deviceHomieDomainInvalid,id={id},domain={homie_domain!r},problem=nonString")
+            if homie_domain.startswith("$") or any(c in homie_domain for c in "/+#"):
+                raise ValueError(f"reason=deviceHomieDomainInvalid,id={id},domain={homie_domain}")
+            # Still only warned about: #92 asks for a domain that is a single VALID
+            # segment, and 0.28.0 never warned about the character set, so the policy's
+            # warn step has to ship before this can raise. `homie` itself, which the
+            # README advertises, is legal; `Homie`, `my_domain` and `ebus.energy` are
+            # not and are published as given for now.
+            if _HOMIE_ID.fullmatch(homie_domain) is None:
+                _warn_invalid_once(
+                    self,
+                    "homieDomainCharacters",
+                    f"reason=deviceHomieDomainInvalid,id={id},domain={homie_domain},"
+                    "problem=invalidCharacter,hint=this will raise in a later minor release",
+                )
         self._name = name if name else id
         self._type = type
         self._parent: Optional[Device] = parent
@@ -2442,13 +2484,14 @@ class Device:
                 self.connect_broker()
         else:
             # Device ids are unique across the tree (convention.md:194). An ancestor or
-            # sibling with this id was refused above; one on another branch publishes to
-            # the same topics too, so the root warns once per id.
+            # sibling with this id was refused above; one on another branch derives the
+            # same base topic, and a device's topic comes from its id alone rather than
+            # from its parent, so two live devices under one id have no correct reading
+            # at all. Refused rather than warned about from 0.31.0 (#91); the device is
+            # not attached, like any other child whose construction raises.
             root = parent.root()
             if any(device._id == id for device in root._tree_pre_order()):
-                _warn_invalid_once(
-                    root, f"duplicateDevice:{id}", f"reason=deviceDuplicateIdInTree,rootID={root._id},id={id}"
-                )
+                raise ValueError(f"reason=deviceDuplicateIdInTree,rootID={root._id},id={id}")
             parent._children.append(self)
         # A device built inside an ancestor's open state_transition() and never
         # populated is announced, empty, when that ancestor's transition closes.
@@ -5336,11 +5379,16 @@ class Controller:
             return False
 
         effective_qos = qos if qos is not None else self._qos
-        # Each subtopic segment follows the id format (convention.md:533). Still sent.
+        # Each subtopic segment follows the id format (convention.md:533). REFUSED from
+        # 0.31.0, where it was warned about and sent (#92). Refused rather than raised:
+        # broadcast() already reports its other two failures by returning False, so a
+        # caller has the handling already, and this is the consumer role rather than the
+        # producer input #91's raise policy is about. A `+` or `#` segment would be
+        # refused by paho anyway, with the link up or down; the rest reached the bus as
+        # a topic no conforming consumer subscribes to.
         if any(_homie_id_problem(segment) is not None for segment in str(subtopic).split("/")):
-            _warn_invalid_once(
-                self, f"broadcastSubtopic:{subtopic}", f"reason=broadcastSubtopicInvalid,subtopic={subtopic}"
-            )
+            logger.warning(f"reason=broadcastSubtopicInvalid,subtopic={subtopic}")
+            return False
         broadcast_topic = f"{self.homie_domain}/{EBUS_HOMIE_VERSION_MAJOR}/$broadcast/{subtopic}"
 
         logger.info(f"reason=broadcasting,topic={broadcast_topic}")
