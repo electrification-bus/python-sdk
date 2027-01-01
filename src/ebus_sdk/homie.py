@@ -131,7 +131,9 @@ def homie_id_problem(value: Any) -> Optional[str]:
 
     Returns ``"empty"``, ``"reservedDollar"`` or ``"invalidCharacter"``, the same
     strings the id raises carry as ``problem=``, so a caller refusing an id of its own
-    can match the SDK's vocabulary.
+    can match the SDK's vocabulary. The rule is lowercase ``a-z``, ``0-9`` and the
+    hyphen, and an id raise carries the pattern itself as ``allowed=`` rather than prose
+    about it (GH #146).
 
     This is the PREDICATE; ``sanitize_homie_id()`` is the coercion. Comparing a value
     against its sanitized form is not a validity test: the coercion collapses hyphen
@@ -266,7 +268,8 @@ def _check_homie_domain(owner: Any, kind: str, ident: str, value: Any) -> None:
             owner,
             "homieDomainCharacters",
             f"reason={kind}HomieDomainInvalid,id={ident},domain={value},"
-            "problem=invalidCharacter,hint=this will raise in a later minor release",
+            f"problem=invalidCharacter,allowed={_HOMIE_ID.pattern},"
+            "hint=this will raise in a later minor release",
         )
         return
     raise ValueError(f"reason={kind}HomieDomainInvalid,id={ident},domain={value!r},problem={problem}")
@@ -283,8 +286,14 @@ def _check_homie_id(kind: str, value: Any) -> None:
     existed. ``sanitize_homie_id()`` is the escape for an id derived from vendor data.
     """
     problem = homie_id_problem(value)
-    if problem is not None:
-        raise ValueError(f"reason={kind}IdInvalid,{kind}ID={value},problem={problem}")
+    if problem is None:
+        return
+    parts = [f"reason={kind}IdInvalid", f"{kind}ID={value}", f"problem={problem}"]
+    if problem == "invalidCharacter":
+        # The pattern itself rather than prose about it: a hand-written charset is a
+        # copy of `_HOMIE_ID` that nothing re-checks (GH #146).
+        parts.append(f"allowed={_HOMIE_ID.pattern}")
+    raise ValueError(",".join(parts))
 
 
 # One-time warning when a `$format` JSONSchema is present but jsonschema is not.
@@ -425,13 +434,47 @@ def property_description_problem(datatype: Any, format: Any = None, retained: An
     return None
 
 
-# The hints each reason code carries when the SDK raises it, so the raise and the
-# predicate cannot describe different rules.
-_PROPERTY_DESCRIPTION_HINTS = {
-    "propertyRetainedNull": "retained must be True or False",
-    "propertyDatatypeMissing": "datatype is required",
-    "propertyColorFormatInvalid": "allowed: rgb, hsv, xyz",
-}
+def _property_description_hint(problem: str, datatype: Any, fmt: Any) -> Optional[str]:
+    """What a legal value would be, for the reason codes that have a legal SET to name.
+
+    DERIVED from the same objects the checks consult, never restated: an allowed set
+    written out by hand goes stale the first time the check behind it changes, and
+    nothing verifies the message against the rule (GH #146). ``allowed: rgb, hsv, xyz``
+    was exactly that, a hand-written copy of ``_COLOR_FORMATS``.
+
+    Returns None where there is no set to name. ``propertyEnumFormatEmptyValue`` and
+    ``propertyEnumFormatDuplicate`` are such cases: the rule's content is "no empty
+    member" and "no duplicates", which ``reason=`` already says, so what those need is
+    the OFFENDING value instead, added by the caller.
+    """
+    if problem == "propertyRetainedNull":
+        return "retained must be True or False"
+    if problem == "propertyDatatypeMissing":
+        return "datatype is required"
+    if problem == "propertyDatatypeUnknown":
+        return f"allowed: {', '.join(sorted(PropertyDatatype._value2member_map_))}"
+    if problem == "propertyFormatMissing":
+        return f"{datatype} requires a format"
+    if problem == "propertyColorFormatInvalid":
+        return f"allowed: {', '.join(sorted(_COLOR_FORMATS))}"
+    return None
+
+
+def _enum_format_offender(problem: str, fmt: Any) -> Optional[str]:
+    """The member that broke an enum ``$format`` rule, for a reason naming no set.
+
+    Obvious at two values and not at forty, which is the case the message exists for.
+    """
+    if not isinstance(fmt, str):
+        return None
+    values = fmt.split(",")
+    if problem == "propertyEnumFormatEmptyValue":
+        positions = [i + 1 for i, v in enumerate(values) if v == ""]
+        return f"emptyAt={positions}" if positions else None
+    if problem == "propertyEnumFormatDuplicate":
+        repeated = [v for v in dict.fromkeys(values) if values.count(v) > 1]
+        return f"duplicated={repeated}" if repeated else None
+    return None
 
 
 def _check_property_description(pid: Any, datatype: Any, fmt: Any, retained: Any = True) -> None:
@@ -452,10 +495,13 @@ def _check_property_description(pid: Any, datatype: Any, fmt: Any, retained: Any
     if problem in ("propertyDatatypeUnknown", "propertyFormatMissing"):
         parts.append(f"datatype={datatype}")
     if problem.startswith("propertyEnum") or problem == "propertyColorFormatInvalid":
-        parts.append(f"format={fmt}")
-    hint = _PROPERTY_DESCRIPTION_HINTS.get(problem)
-    if problem == "propertyFormatMissing":
-        hint = f"{datatype} requires a format"
+        # Quoted: an enum format contains commas, and these messages are comma-separated
+        # fields, so a bare `format=a,,b` runs into whatever follows it.
+        parts.append(f"format={fmt!r}")
+    offender = _enum_format_offender(problem, fmt)
+    if offender:
+        parts.append(offender)
+    hint = _property_description_hint(problem, datatype, fmt)
     if hint:
         parts.append(f"hint={hint}")
     raise ValueError(",".join(parts))
