@@ -4,13 +4,7 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
-### Removed
-
-- The private `_retained_property_count`, which had no caller anywhere in the package ([#142](https://github.com/electrification-bus/python-sdk/issues/142)).
-
-### Fixed
-
-- `Controller` validates its `homie_domain` where it accepted any value. A controller built with `"my/domain"`, `"+"` or `"#"` interpolated it straight into its subscription filters and silently watched the wrong topics, while a `Device` given the same value raised, an asymmetry 0.31.0 introduced by making the device side refuse. Both ends now apply one rule, at construction and at `start_discovery(homie_domain=...)`, and an empty domain falls back to the eBus domain on the controller side as it already did on the device side ([#91](https://github.com/electrification-bus/python-sdk/issues/91)).
+## [0.32.0] — 2027-01-01
 
 ### Added
 
@@ -21,8 +15,15 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 - `Controller.property_is_retained()`, replacing the private `_is_non_retained`: whether a discovered property is retained, as a TRI-STATE `Optional[bool]`. `retained` is absent from a `$description` whenever it is true, so absent means retained and only a literal `false` means not; `None` is the separate answer for something this controller has not discovered. The private returned `False` for both, which is a safe QoS default and a wrong public assertion. `set_property()` now tests `is False` rather than truthiness ([#142](https://github.com/electrification-bus/python-sdk/issues/142)).
 - `EBUS_HOMIE_DOMAIN`, `EBUS_HOMIE_VERSION_MAJOR` and `EBUS_HOMIE_VERSION_MINOR` are exported from `ebus_sdk`, where `EBUS_HOMIE_MQTT_QOS` from the same block already was. `span-hass` redefined the domain constant and `distribution-enclosure-simulator` hardcoded `"ebus/5"`, both because the values read as not-for-consumers. `EBUS_HOMIE_VERSION_MINOR` goes with the major because it is what a device writes into `$description`'s `homie` field ([#142](https://github.com/electrification-bus/python-sdk/issues/142)).
 - `homie_domain_problem()`, exported from `ebus_sdk`: why a value is not a usable Homie domain, as `None` or one of `nonString`, `empty`, `reservedDollar`, `separatorOrWildcard`, `invalidCharacter`. The domain rule is NOT the id rule and cannot share `homie_id_problem()`: a domain is a single topic segment the `+` discovery wildcard must be able to match, so it shares the character set but differs on the empty case, which a device treats as "use the default" rather than as an error. The rule previously had no named implementation at all, written inline in `Device.__init__`, which is why nothing else applied it ([#91](https://github.com/electrification-bus/python-sdk/issues/91)).
-
 - `homie_id_problem()`, exported from `ebus_sdk`: why a value is not a valid Homie topic id, as `None` or one of `empty`, `reservedDollar`, `invalidCharacter`, the same strings the id raises carry as `problem=`. A consumer that composes ids and wants to refuse an invalid one with provenance the SDK cannot carry, naming the profile file or the template responsible, previously had no supported check and the obvious derivation was wrong in both directions: `sanitize_homie_id(value) == value` rejects `a--b`, `-a` and `a-`, which the id rule permits, because the coercion collapses hyphen runs and strips edge hyphens, and accepts `""`, which the rule forbids. Both functions now say which is the predicate and which the coercion ([#138](https://github.com/electrification-bus/python-sdk/issues/138)).
+
+### Removed
+
+- The private `_retained_property_count`, which had no caller anywhere in the package ([#142](https://github.com/electrification-bus/python-sdk/issues/142)).
+
+### Fixed
+
+- `Controller` validates its `homie_domain` where it accepted any value. A controller built with `"my/domain"`, `"+"` or `"#"` interpolated it straight into its subscription filters and silently watched the wrong topics, while a `Device` given the same value raised, an asymmetry 0.31.0 introduced by making the device side refuse. Both ends now apply one rule, at construction and at `start_discovery(homie_domain=...)`, and an empty domain falls back to the eBus domain on the controller side as it already did on the device side ([#91](https://github.com/electrification-bus/python-sdk/issues/91)).
 
 ## [0.31.0] — 2026-12-31
 
@@ -567,7 +568,8 @@ The 0.2.0 release introduces first-class parent/child device trees on both the d
 
 Initial public release on PyPI. It predates this repo's tagging convention (the earliest tag is `v0.1.4`), so there is no `v0.1.2` tag to read; the published artifact on PyPI is the record of the surface that shipped.
 
-[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.31.0...HEAD
+[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.32.0...HEAD
+[0.32.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.32.0
 [0.31.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.31.0
 [0.30.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.30.0
 [0.29.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.29.0
