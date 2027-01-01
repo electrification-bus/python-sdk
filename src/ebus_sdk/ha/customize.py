@@ -98,6 +98,12 @@ def _capability_of(ctx: PropertyContext) -> Optional[str]:
 
     Falls back to the node id when the node `$type` is absent or not an eBus
     capability type (node ids are conventionally the capability name).
+
+    Deliberately NOT ``ebus_sdk.capability_of``, which is strict and returns None for a
+    type outside the namespace. The bridge maps whatever it is given rather than
+    rejecting it, because a property it cannot classify still becomes a Home Assistant
+    entity, so the id fallback is the behavior wanted here and tests pin it. A consumer
+    asking "what capability is this, authoritatively" wants the strict one.
     """
     node_type = ctx.node_type or ""
     marker = ".capability."
