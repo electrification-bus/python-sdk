@@ -4,9 +4,16 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.33.0] — 2027-01-01
+
 ### Added
 
 - `ebus_sdk.testing`, a broker-free transport to test a device or controller against, plus a `recording_transport` pytest fixture. Every consumer testing a device-role `Device` without a broker hand-rolls a harness and they get the same things wrong: that a zero-length retained payload RETRACTS a topic rather than storing an empty one, that `is_running` is lifecycle rather than link state (a fake tracking the link in both closes the publish gate for a whole outage), and that a `MagicMock` answers every attribute, so an accidental `stop()` or `publish_and_flush()` on an injected client passes silently. `RecordingTransport` satisfies both role protocols, models the retained store, keeps an ordered publish log, and raises `AttributeError` with the reason on anything the SDK provably never calls on an injected transport. It does not cover `stop()`, `declare_lost()` or the flush barrier, which resolve on the client the SDK builds; a double for those belongs with the transport package. The SDK does not depend on pytest: the fixture decoration is conditional, and `ebus_sdk.testing` is not imported from the package root ([#142](https://github.com/electrification-bus/python-sdk/issues/142)).
+
+### Changed
+
+- A raise now names what a legal value would be, not only which rule was broken. `reason=` identifies the rule, and a reader who does not already know that rule could not tell from the message what a correct value looks like. `propertyDatatypeUnknown` now carries the nine legal datatypes, an invalid id and an invalid domain carry the allowed pattern as `allowed=`, `propertyEnumFormatDuplicate` names which values duplicate, and `propertyEnumFormatEmptyValue` names the empty members' positions. Each allowed set is DERIVED from the object the check consults (`PropertyDatatype`, `_COLOR_FORMATS`, the compiled id pattern) rather than written out: `hint=allowed: rgb, hsv, xyz` was a hand-written copy of `_COLOR_FORMATS` that would have gone stale the first time that set changed, with nothing to catch it. Reason codes are unchanged, so a consumer comparing against `property_description_problem()` or `homie_id_problem()` is unaffected. Raised by the `ebus-devicekit` session from the position of reading these errors ([#146](https://github.com/electrification-bus/python-sdk/issues/146)).
+- A `$format` in an error message is now quoted and the list-valued fields are bracketed. These messages are comma-separated `key=value` fields and an enum format contains commas, so a bare `format=a,,b` ran into whatever followed it ([#146](https://github.com/electrification-bus/python-sdk/issues/146)).
 
 ### Removed
 
@@ -16,11 +23,6 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 - A caller-supplied transport that delivers an inbound payload as `str` no longer breaks every `/set`. `Property._settable_callback` called `.decode("utf-8")` on whatever it was handed, so a `str` payload raised `AttributeError` into the generic handler and was reported as `reason=propertySetCallbackException`, naming the callback for a fault in the payload; the property never saw the command. It now uses the same `_decode_payload` helper the controller path already used, which takes either. Nothing in `transport.py` obliged a transport to deliver bytes: `MqttTransport.subscribe` types its callback as `Any`, and paho's bytes are a property of paho rather than of the contract. The protocol docstring now states what a callback is called with, since that was not discoverable. Undecodable bytes are now reported as `reason=payloadNotUtf8` rather than as a callback exception ([#149](https://github.com/electrification-bus/python-sdk/issues/149)).
 - `_decode_payload` decodes a `bytearray`. It tested `isinstance(payload, bytes)`, which a `bytearray` fails, so one was returned undecoded to callers typed for `str` ([#149](https://github.com/electrification-bus/python-sdk/issues/149)).
-
-### Changed
-
-- A raise now names what a legal value would be, not only which rule was broken. `reason=` identifies the rule, and a reader who does not already know that rule could not tell from the message what a correct value looks like. `propertyDatatypeUnknown` now carries the nine legal datatypes, an invalid id and an invalid domain carry the allowed pattern as `allowed=`, `propertyEnumFormatDuplicate` names which values duplicate, and `propertyEnumFormatEmptyValue` names the empty members' positions. Each allowed set is DERIVED from the object the check consults (`PropertyDatatype`, `_COLOR_FORMATS`, the compiled id pattern) rather than written out: `hint=allowed: rgb, hsv, xyz` was a hand-written copy of `_COLOR_FORMATS` that would have gone stale the first time that set changed, with nothing to catch it. Reason codes are unchanged, so a consumer comparing against `property_description_problem()` or `homie_id_problem()` is unaffected. Raised by the `ebus-devicekit` session from the position of reading these errors ([#146](https://github.com/electrification-bus/python-sdk/issues/146)).
-- A `$format` in an error message is now quoted and the list-valued fields are bracketed. These messages are comma-separated `key=value` fields and an enum format contains commas, so a bare `format=a,,b` ran into whatever followed it ([#146](https://github.com/electrification-bus/python-sdk/issues/146)).
 
 ## [0.32.0] — 2027-01-01
 
@@ -586,7 +588,8 @@ The 0.2.0 release introduces first-class parent/child device trees on both the d
 
 Initial public release on PyPI. It predates this repo's tagging convention (the earliest tag is `v0.1.4`), so there is no `v0.1.2` tag to read; the published artifact on PyPI is the record of the surface that shipped.
 
-[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.32.0...HEAD
+[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.33.0...HEAD
+[0.33.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.33.0
 [0.32.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.32.0
 [0.31.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.31.0
 [0.30.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.30.0
