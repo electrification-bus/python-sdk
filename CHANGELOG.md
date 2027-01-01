@@ -4,7 +4,13 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- `Controller` validates its `homie_domain` where it accepted any value. A controller built with `"my/domain"`, `"+"` or `"#"` interpolated it straight into its subscription filters and silently watched the wrong topics, while a `Device` given the same value raised, an asymmetry 0.31.0 introduced by making the device side refuse. Both ends now apply one rule, at construction and at `start_discovery(homie_domain=...)`, and an empty domain falls back to the eBus domain on the controller side as it already did on the device side ([#91](https://github.com/electrification-bus/python-sdk/issues/91)).
+
 ### Added
+
+- `homie_domain_problem()`, exported from `ebus_sdk`: why a value is not a usable Homie domain, as `None` or one of `nonString`, `empty`, `reservedDollar`, `separatorOrWildcard`, `invalidCharacter`. The domain rule is NOT the id rule and cannot share `homie_id_problem()`: a domain is a single topic segment the `+` discovery wildcard must be able to match, so it shares the character set but differs on the empty case, which a device treats as "use the default" rather than as an error. The rule previously had no named implementation at all, written inline in `Device.__init__`, which is why nothing else applied it ([#91](https://github.com/electrification-bus/python-sdk/issues/91)).
 
 - `homie_id_problem()`, exported from `ebus_sdk`: why a value is not a valid Homie topic id, as `None` or one of `empty`, `reservedDollar`, `invalidCharacter`, the same strings the id raises carry as `problem=`. A consumer that composes ids and wants to refuse an invalid one with provenance the SDK cannot carry, naming the profile file or the template responsible, previously had no supported check and the obvious derivation was wrong in both directions: `sanitize_homie_id(value) == value` rejects `a--b`, `-a` and `a-`, which the id rule permits, because the coercion collapses hyphen runs and strips edge hyphens, and accepts `""`, which the rule forbids. Both functions now say which is the predicate and which the coercion ([#138](https://github.com/electrification-bus/python-sdk/issues/138)).
 

@@ -148,6 +148,52 @@ def homie_id_problem(value: Any) -> Optional[str]:
     return None
 
 
+def homie_domain_problem(value: Any) -> Optional[str]:
+    """Why ``value`` is not a usable Homie domain, or None when it is.
+
+    Returns ``"nonString"``, ``"empty"``, ``"reservedDollar"``, ``"separatorOrWildcard"``
+    or ``"invalidCharacter"``. The DOMAIN rule is not the id rule: a domain is a single
+    topic segment (convention.md:157) that the `+` discovery wildcard must be able to
+    match (:161), so it shares the id character set but differs on the empty case, which
+    a ``Device`` treats as "use the default" rather than as an error.
+
+    Severity is the caller's: ``Device`` and ``Controller`` both refuse a domain they
+    cannot build a usable topic from, fall back to the eBus domain for ``"empty"``, and
+    only warn about ``"invalidCharacter"`` until that can raise (GH #91, #92).
+    """
+    if not isinstance(value, str):
+        return "nonString"
+    if value == "":
+        return "empty"
+    if value.startswith("$"):
+        return "reservedDollar"
+    if any(c in value for c in "/+#"):
+        return "separatorOrWildcard"
+    if _HOMIE_ID.fullmatch(value) is None:
+        return "invalidCharacter"
+    return None
+
+
+def _check_homie_domain(owner: Any, kind: str, ident: str, value: Any) -> None:
+    """Apply ``homie_domain_problem`` with the SDK's own severities.
+
+    Shared by ``Device`` and ``Controller`` so a domain a device refuses cannot be one a
+    controller silently builds a subscription filter from.
+    """
+    problem = homie_domain_problem(value)
+    if problem in (None, "empty"):
+        return
+    if problem == "invalidCharacter":
+        _warn_invalid_once(
+            owner,
+            "homieDomainCharacters",
+            f"reason={kind}HomieDomainInvalid,id={ident},domain={value},"
+            "problem=invalidCharacter,hint=this will raise in a later minor release",
+        )
+        return
+    raise ValueError(f"reason={kind}HomieDomainInvalid,id={ident},domain={value!r},problem={problem}")
+
+
 def _check_homie_id(kind: str, value: Any) -> None:
     """Raise when a device, node or property id is not a Homie topic id (:39, :41).
 
@@ -2437,23 +2483,8 @@ class Device:
         # irregular: `/` changes the tree's topic depth so a consumer's parser drops
         # it, `+` and `#` make paho refuse the publish outright, and a non-str reaches
         # startswith and raises something less useful than this.
-        if homie_domain is not None and homie_domain != "":
-            if not isinstance(homie_domain, str):
-                raise ValueError(f"reason=deviceHomieDomainInvalid,id={id},domain={homie_domain!r},problem=nonString")
-            if homie_domain.startswith("$") or any(c in homie_domain for c in "/+#"):
-                raise ValueError(f"reason=deviceHomieDomainInvalid,id={id},domain={homie_domain}")
-            # Still only warned about: #92 asks for a domain that is a single VALID
-            # segment, and 0.28.0 never warned about the character set, so the policy's
-            # warn step has to ship before this can raise. `homie` itself, which the
-            # README advertises, is legal; `Homie`, `my_domain` and `ebus.energy` are
-            # not and are published as given for now.
-            if _HOMIE_ID.fullmatch(homie_domain) is None:
-                _warn_invalid_once(
-                    self,
-                    "homieDomainCharacters",
-                    f"reason=deviceHomieDomainInvalid,id={id},domain={homie_domain},"
-                    "problem=invalidCharacter,hint=this will raise in a later minor release",
-                )
+        if homie_domain is not None:
+            _check_homie_domain(self, "device", str(id), homie_domain)
         self._name = name if name else id
         self._type = type
         self._parent: Optional[Device] = parent
@@ -4227,7 +4258,11 @@ class Controller:
                 "pick single-device mode (device_id) or tree-rooted mode (root_device_id)"
             )
 
-        self.homie_domain = homie_domain
+        # Validated like a Device's. Without this a Controller built with "my/domain" or
+        # "+" interpolated it straight into its subscription filters and silently watched
+        # the wrong topics, while a Device with the same value refused it (GH #91).
+        _check_homie_domain(self, "controller", str(device_id or root_device_id or "*"), homie_domain)
+        self.homie_domain = homie_domain or EBUS_HOMIE_DOMAIN
         self.device_id = device_id
         self.root_device_id = root_device_id
         self._qos = qos
@@ -4480,6 +4515,10 @@ class Controller:
             logger.error("reason=discoveryFailedNoConnection")
             return
 
+        # The override takes the same rule as the constructor's: this domain becomes a
+        # subscription filter directly.
+        if homie_domain is not None:
+            _check_homie_domain(self, "controller", str(self.device_id or self.root_device_id or "*"), homie_domain)
         domain = homie_domain or self.homie_domain
 
         if self.is_tree_rooted:

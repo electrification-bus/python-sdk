@@ -32,6 +32,7 @@ from .homie import (
 from .homie import (
     datatype_from_type,
     ebus_cfg_add_auth,
+    homie_domain_problem,
     homie_id_problem,
     sanitize_homie_id,
     encode_empty_string,
@@ -106,6 +107,7 @@ __all__ = [
     # Utilities
     "datatype_from_type",
     "ebus_cfg_add_auth",
+    "homie_domain_problem",
     "homie_id_problem",
     "sanitize_homie_id",
     "encode_empty_string",

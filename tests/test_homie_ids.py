@@ -16,6 +16,7 @@ from ebus_sdk.homie import (
     Node,
     Property,
     PropertyDatatype,
+    homie_domain_problem,
     homie_id_problem,
     sanitize_homie_id,
 )
@@ -299,6 +300,51 @@ class TestBroadcastSubtopic:
             log.removeHandler(handler)
         assert any("broadcastSubtopicInvalid" in r.getMessage() for r in records)
         assert not any("will raise" in r.getMessage() for r in records)
+
+
+class TestHomieDomainProblem:
+    """The domain rule is not the id rule, and both ends must apply it (GH #91)."""
+
+    @pytest.mark.parametrize(
+        "domain, problem",
+        [
+            ("ebus", None),
+            ("homie", None),
+            ("", "empty"),
+            ("$sys", "reservedDollar"),
+            ("a/b", "separatorOrWildcard"),
+            ("a+", "separatorOrWildcard"),
+            ("#", "separatorOrWildcard"),
+            ("Homie", "invalidCharacter"),
+            (5, "nonString"),
+        ],
+    )
+    def test_the_predicate(self, domain, problem):
+        assert homie_domain_problem(domain) == problem
+
+    def test_it_differs_from_the_id_rule_on_empty(self):
+        """A Device treats an empty domain as "use the default", where an empty id is an
+        error, so the two rules cannot share a predicate."""
+        assert homie_domain_problem("") == "empty"
+        assert Device(id="d", homie_domain="").homie_domain() == EBUS_HOMIE_DOMAIN
+
+    @pytest.mark.parametrize("domain", ["a/b", "a+", "#", "$sys", 5])
+    def test_a_controller_refuses_what_a_device_refuses(self, domain):
+        """The asymmetry this closes: a Controller interpolated its domain straight into
+        its subscription filters, so it silently watched the wrong topics for a value a
+        Device refused."""
+        with pytest.raises(ValueError, match="deviceHomieDomainInvalid"):
+            Device(id="d", homie_domain=domain)
+        with pytest.raises(ValueError, match="controllerHomieDomainInvalid"):
+            Controller(mqttc=MagicMock(), homie_domain=domain)
+
+    def test_a_controller_falls_back_on_an_empty_domain(self):
+        assert Controller(mqttc=MagicMock(), homie_domain="").homie_domain == EBUS_HOMIE_DOMAIN
+
+    def test_start_discovery_checks_its_override(self):
+        ctrl = Controller(mqttc=MagicMock())
+        with pytest.raises(ValueError, match="controllerHomieDomainInvalid"):
+            ctrl.start_discovery(homie_domain="a/b")
 
 
 class TestHomieIdProblem:
