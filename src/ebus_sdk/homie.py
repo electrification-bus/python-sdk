@@ -3554,7 +3554,7 @@ class Device:
     def _description_changed(self) -> bool:
         """Whether ``$description`` now differs from the one last published."""
         try:
-            return self._description_content_hash(self.description()) != self._last_description_content_hash
+            return description_content_hash(self.description()) != self._last_description_content_hash
         except Exception:
             # publish_description() logs the compose failure.
             return True
@@ -3739,7 +3739,7 @@ class Device:
                     # Updated here — the single $description chokepoint — so every
                     # caller (publish_description, _notify_structural_change,
                     # reconnect) keeps the hash current.
-                    self._last_description_content_hash = self._description_content_hash(description)
+                    self._last_description_content_hash = description_content_hash(description)
         except Exception as e:
             logger.exception(f"reason=devicePublishException,id={self._id},attribute={attribute},value={value},e={e}")
 
@@ -3824,15 +3824,6 @@ class Device:
         else:
             self.publish("$state", value=self._state)
 
-    @staticmethod
-    def _description_content_hash(description: dict) -> str:
-        """Deprecated alias for the module-level ``description_content_hash()``.
-
-        Kept because rust-sdk's vector generator calls it, which is what prompted the
-        public pair (GH #142); it will go once that has moved.
-        """
-        return description_content_hash(description)
-
     def publish_description(self, republish: bool = False) -> None:
         """Publish this device's ``$description`` if its content changed.
 
@@ -3862,7 +3853,7 @@ class Device:
 
         try:
             description = self.description()
-            changed = self._description_content_hash(description) != self._last_description_content_hash
+            changed = description_content_hash(description) != self._last_description_content_hash
         except Exception as e:
             # Best-effort, like every Device.publish(): one unserializable entry must
             # not abort a tree-wide refresh.
