@@ -4,6 +4,10 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-12-31
+
+Invalid ids, topics and domains raise, discharging #91's warn-then-raise policy for phase 2. Breaking for a producer whose ids come from vendor data: run them through `sanitize_homie_id()`.
+
 ### Changed
 
 - Breaking: an invalid device, node or property id raises `ValueError` where 0.28.0 warned and published. This discharges #91's policy that invalid producer input warns in one release and raises in the next; 0.28.0 was the warn release and the raise was due in 0.29.0. Every way an invalid id failed was silent in a different direction, which is why a producer-side warning was the wrong channel: a `+` or `#` id was swallowed as a publish exception and never left the process, a `/` or `$` id was published and then dropped by a consumer's own topic parser, and an empty node id left a `$description` naming a property whose topic never existed. `sanitize_homie_id()` is the escape for an id derived from vendor data. The check now runs before the first assignment in all three constructors, where `Node` previously validated at the end of its own, so a refused id leaves nothing half-built, and a refused child is not attached to its parent. `PropertySpec` checks `prop_id` and `DeviceSpec` a literal `device_id` at declaration time, so a bad one is refused before any device is built rather than mid-materialization; a capability is NOT checked, since `node_id` is a caller-supplied callable and a capability need not be a wire segment ([#91](https://github.com/electrification-bus/python-sdk/issues/91), [#92](https://github.com/electrification-bus/python-sdk/issues/92)).
@@ -543,7 +547,8 @@ The 0.2.0 release introduces first-class parent/child device trees on both the d
 
 Initial public release on PyPI. It predates this repo's tagging convention (the earliest tag is `v0.1.4`), so there is no `v0.1.2` tag to read; the published artifact on PyPI is the record of the surface that shipped.
 
-[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/electrification-bus/python-sdk/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.31.0
 [0.30.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.30.0
 [0.29.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.29.0
 [0.28.0]: https://github.com/electrification-bus/python-sdk/releases/tag/v0.28.0
