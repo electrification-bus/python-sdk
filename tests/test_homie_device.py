@@ -9,6 +9,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ebus_sdk.testing import RecordingTransport
+
 from ebus_sdk import SetRefused
 from ebus_sdk.homie import (
     Property,
@@ -33,6 +35,14 @@ from ebus_sdk.homie import (
 
 
 def _mock_mqtt_client():
+    """A stand-in for the client the SDK BUILDS, returned from a patched from_config.
+
+    Deliberately still a MagicMock: these tests exercise the owned path, where the SDK
+    does call start(), stop() and the flush barrier, so a strict double would have to
+    implement them and would stop being a stand-in for paho's behaviour.
+    For an INJECTED client use ebus_sdk.testing.RecordingTransport, which refuses the
+    owned-only members and so guards the injection guarantee rather than hiding it.
+    """
     """Create a MagicMock that behaves like MqttClient."""
     mock = MagicMock()
     mock.is_running = True
@@ -1182,7 +1192,7 @@ class TestNodeDescription:
 
     def test_device_as_dict_keys_nodes_by_id(self):
         # GH #87: a set literal here raised TypeError for any device with a node.
-        dev = Device(id="d1", name="D", type="t", mqttc=_mock_mqtt_client())
+        dev = Device(id="d1", name="D", type="t", mqttc=RecordingTransport())
         dev.add_node(Node(id="core", name="Core", type="sensor"))
         d = dev.as_dict()
         assert d["id"] == "d1"
@@ -2670,12 +2680,12 @@ class TestDeviceBYOTransport:
 
     def test_mqttc_and_mqtt_cfg_are_mutually_exclusive(self, mock_paho):
         with pytest.raises(ValueError, match="mqtt_cfg= and mqttc="):
-            Device(id="panel-1", mqtt_cfg={"host": "x"}, mqttc=_mock_mqtt_client())
+            Device(id="panel-1", mqtt_cfg={"host": "x"}, mqttc=RecordingTransport())
 
     def test_mqttc_and_parent_are_mutually_exclusive(self, mock_paho):
-        root = Device(id="panel-1", mqttc=_mock_mqtt_client())
+        root = Device(id="panel-1", mqttc=RecordingTransport())
         with pytest.raises(ValueError, match="parent= and mqttc="):
-            Device(id="circuit-1", parent=root, mqttc=_mock_mqtt_client())
+            Device(id="circuit-1", parent=root, mqttc=RecordingTransport())
 
     def test_injected_root_takes_children_sharing_the_client(self, mock_paho):
         client = _mock_mqtt_client()
@@ -3055,7 +3065,7 @@ class TestTransportFreeLogSeverity:
     def test_an_injected_client_is_not_transport_free(self):
         """Bring-your-own-transport is the opposite of transport-free, even though both
         leave `_mqtt_cfg` unset — the client is present, so its absence would be an anomaly."""
-        root = Device(id="root", type="dev.root", mqttc=_mock_mqtt_client())
+        root = Device(id="root", type="dev.root", mqttc=RecordingTransport())
 
         assert root._transport_free() is False
 
