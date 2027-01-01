@@ -225,3 +225,44 @@ class TestTheFixtureAndEmptyStrings:
         transport.unsubscribe("a/b")
         assert transport.unsubscribed == ["a/b"]
         assert transport.deliver("a/b", "x") is False
+
+
+class TestInboundPayloadTypes:
+    """A caller-supplied transport may deliver bytes, bytearray or str (GH #149)."""
+
+    @staticmethod
+    def _settable(transport):
+        received = []
+        device = Device(id="dev", mqttc=transport)
+        with device.state_transition():
+            node = Node(id="n")
+            device.add_node(node)
+            node.add_property(
+                Property(
+                    id="p",
+                    datatype=PropertyDatatype.STRING,
+                    settable=True,
+                    set_callback=received.append,
+                )
+            )
+        return received
+
+    @pytest.mark.parametrize("payload", [b"hello", bytearray(b"hello"), "hello"], ids=["bytes", "bytearray", "str"])
+    def test_every_payload_type_reaches_the_callback(self, payload):
+        """paho delivers bytes, but nothing in the transport contract obliges a
+        caller-supplied transport to match it."""
+        transport = RecordingTransport()
+        received = self._settable(transport)
+        transport.subscriptions["ebus/5/dev/n/p/set"]("ebus/5/dev/n/p/set", payload, False)
+        assert received == ["hello"]
+
+    def test_undecodable_bytes_are_reported_as_a_payload_fault(self, caplog):
+        """Not as propertySetCallbackException, which named the callback for a fault in
+        the payload and told a reader to look in the wrong place."""
+        transport = RecordingTransport()
+        received = self._settable(transport)
+        with caplog.at_level("WARNING"):
+            transport.subscriptions["ebus/5/dev/n/p/set"]("ebus/5/dev/n/p/set", b"\xff\xfe", False)
+        assert received == []
+        assert "reason=payloadNotUtf8" in caplog.text
+        assert "propertySetCallbackException" not in caplog.text

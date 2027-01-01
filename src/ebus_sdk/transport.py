@@ -27,6 +27,15 @@ class MqttTransport(Protocol):
     Signatures mirror ``ebus_mqtt_client.MqttClient`` exactly, including the ``Any`` on
     ``subscribe``'s callback, so that ``MqttClient`` satisfies every protocol here unchanged.
     Returns are ``object`` because every call site in the SDK discards them.
+
+    **What a subscription callback is called with.** ``callback(topic, payload)``, and
+    ``callback(topic, payload, retain)`` for a subscription made with ``with_retain``.
+    ``topic`` is the concrete topic, not the filter. ``payload`` may be ``bytes``,
+    ``bytearray`` or ``str``: paho delivers bytes, so that is what the client the SDK
+    builds passes on, but the SDK decodes whichever it is given and a transport is not
+    obliged to match paho. This was worth stating because the ``Any`` above says nothing
+    about it, and the device ``/set`` path used to require bytes specifically, so a
+    transport delivering str broke every inbound ``/set`` (GH #149).
     """
 
     def publish(self, topic: str, data: str, qos: int = 1, retain: bool = False) -> object: ...
