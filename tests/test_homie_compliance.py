@@ -537,11 +537,6 @@ class TestDescriptionHashExports:
         assert description_version(description) == int(description_content_hash(description)[:13], 16)
         assert 0 <= description_version(description) < 2**52
 
-    def test_the_private_alias_still_agrees(self):
-        """Kept until rust-sdk's vector generator moves off it."""
-        description = self._described()
-        assert Device._description_content_hash(description) == description_content_hash(description)
-
     def test_hashing_the_published_bytes_does_not_reproduce_it(self):
         """The trap the docstring names: the canonical form is sorted and the published
         document is not, so a consumer must reparse rather than hash the payload."""
