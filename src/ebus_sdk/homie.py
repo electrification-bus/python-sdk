@@ -148,6 +148,36 @@ def homie_id_problem(value: Any) -> Optional[str]:
     return None
 
 
+def description_content_hash(description: dict) -> str:
+    """The SHA-256 hex digest of a ``$description`` with ``version`` removed.
+
+    ``description_version()`` derives the document's ``version`` from this, and the
+    publish gate compares it to decide whether the document changed.
+
+    The input is canonicalized as ``json.dumps(content, sort_keys=True)``. The PUBLISHED
+    document is not sorted, so a consumer cannot recompute this from a recorded payload
+    by hashing the bytes: reparse it, drop ``version``, and pass the dict.
+
+    This recipe is the SDK's choice, not a convention requirement. convention.md:215 asks
+    only for a new version whenever the document changes and allows non-sequential
+    values; cpp-sdk uses an FNV-1a writer over the serialized document instead. It is
+    public because rust-sdk pins its own digest against this one and was calling the
+    private method to do it (GH #142).
+    """
+    content = {k: v for k, v in description.items() if k != "version"}
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def description_version(description: dict) -> int:
+    """The ``version`` the SDK derives for a ``$description``: an integer below 2^52.
+
+    The top 52 bits of ``description_content_hash()``, so an unchanged document keeps
+    its version across reconnects and a changed one gets a new value. Not monotonic: a
+    consumer comparing two versions can tell "different" but never "newer".
+    """
+    return int(description_content_hash(description)[:13], 16)
+
+
 def homie_domain_problem(value: Any) -> Optional[str]:
     """Why ``value`` is not a usable Homie domain, or None when it is.
 
@@ -310,6 +340,52 @@ _DESCRIPTION_CORE_FIELDS = frozenset(
 )
 
 
+def property_description_problem(datatype: Any, format: Any = None, retained: Any = True) -> Optional[str]:
+    """Why these property ``$description`` fields are not Homie 5 legal, or None.
+
+    Returns the ``reason=`` code the constructors raise: ``propertyRetainedNull``,
+    ``propertyDatatypeMissing``, ``propertyDatatypeUnknown``, ``propertyFormatMissing``,
+    ``propertyEnumFormatEmptyValue``, ``propertyEnumFormatDuplicate`` or
+    ``propertyColorFormatInvalid``.
+
+    The PREDICATE beside the mutators. ``Property.set_format()`` applies these rules but
+    only by raising on mutation, so asking whether a ``$format`` is legal for a datatype
+    meant constructing a throwaway ``Property`` and catching ``ValueError``. A consumer
+    walking a DISCOVERED description, where the fields come from another producer, needs
+    to ask without mutating anything (GH #142).
+
+    ``retained`` defaults True, the Homie default, so a caller checking only a datatype
+    and format need not pass it.
+    """
+    if retained is None:
+        return "propertyRetainedNull"
+    if datatype is None:
+        return "propertyDatatypeMissing"
+    if datatype not in PropertyDatatype._value2member_map_:
+        return "propertyDatatypeUnknown"
+    if datatype in (PropertyDatatype.ENUM, PropertyDatatype.COLOR) and not format:
+        return "propertyFormatMissing"
+    if datatype == PropertyDatatype.ENUM and isinstance(format, str):
+        values = format.split(",")
+        if "" in values:
+            return "propertyEnumFormatEmptyValue"
+        if len(set(values)) != len(values):
+            return "propertyEnumFormatDuplicate"
+    if datatype == PropertyDatatype.COLOR and isinstance(format, str):
+        if not set(format.split(",")) <= _COLOR_FORMATS:
+            return "propertyColorFormatInvalid"
+    return None
+
+
+# The hints each reason code carries when the SDK raises it, so the raise and the
+# predicate cannot describe different rules.
+_PROPERTY_DESCRIPTION_HINTS = {
+    "propertyRetainedNull": "retained must be True or False",
+    "propertyDatatypeMissing": "datatype is required",
+    "propertyColorFormatInvalid": "allowed: rgb, hsv, xyz",
+}
+
+
 def _check_property_description(pid: Any, datatype: Any, fmt: Any, retained: Any = True) -> None:
     """Raise ``ValueError`` for property ``$description`` fields Homie 5 rejects (#91).
 
@@ -317,28 +393,24 @@ def _check_property_description(pid: Any, datatype: Any, fmt: Any, retained: Any
     required (:340) and must be a Homie 5 datatype; ``enum`` and ``color`` require
     a ``format``; an enum format lists at least one value, none empty and none
     duplicated (:392); a color format lists only ``rgb``, ``hsv`` and ``xyz`` (:393).
+
+    The rules themselves live in ``property_description_problem()``, so the public
+    predicate and this raise cannot disagree.
     """
-    if retained is None:
-        raise ValueError(f"reason=propertyRetainedNull,propertyID={pid},hint=retained must be True or False")
-    if datatype is None:
-        raise ValueError(f"reason=propertyDatatypeMissing,propertyID={pid},hint=datatype is required")
-    if datatype not in PropertyDatatype._value2member_map_:
-        raise ValueError(f"reason=propertyDatatypeUnknown,propertyID={pid},datatype={datatype}")
-    if datatype in (PropertyDatatype.ENUM, PropertyDatatype.COLOR) and not fmt:
-        raise ValueError(
-            f"reason=propertyFormatMissing,propertyID={pid},datatype={datatype},hint={datatype} requires a format"
-        )
-    if datatype == PropertyDatatype.ENUM and isinstance(fmt, str):
-        values = fmt.split(",")
-        if "" in values:
-            raise ValueError(f"reason=propertyEnumFormatEmptyValue,propertyID={pid},format={fmt}")
-        if len(set(values)) != len(values):
-            raise ValueError(f"reason=propertyEnumFormatDuplicate,propertyID={pid},format={fmt}")
-    if datatype == PropertyDatatype.COLOR and isinstance(fmt, str):
-        if not set(fmt.split(",")) <= _COLOR_FORMATS:
-            raise ValueError(
-                f"reason=propertyColorFormatInvalid,propertyID={pid},format={fmt},hint=allowed: rgb, hsv, xyz"
-            )
+    problem = property_description_problem(datatype, fmt, retained)
+    if problem is None:
+        return
+    parts = [f"reason={problem}", f"propertyID={pid}"]
+    if problem in ("propertyDatatypeUnknown", "propertyFormatMissing"):
+        parts.append(f"datatype={datatype}")
+    if problem.startswith("propertyEnum") or problem == "propertyColorFormatInvalid":
+        parts.append(f"format={fmt}")
+    hint = _PROPERTY_DESCRIPTION_HINTS.get(problem)
+    if problem == "propertyFormatMissing":
+        hint = f"{datatype} requires a format"
+    if hint:
+        parts.append(f"hint={hint}")
+    raise ValueError(",".join(parts))
 
 
 @dataclass(frozen=True)
@@ -664,15 +736,25 @@ def _encode_boolean(value: Any) -> tuple:
     return ("true" if value else "false"), None
 
 
-def _enum_values(format_: Any) -> Optional[list]:
-    return format_.split(",") if isinstance(format_, str) and format_ else None
+def enum_format_values(format: Any) -> Optional[list]:
+    """The values an ``enum`` ``$format`` declares, or None when it declares none.
+
+    A literal comma split: convention.md:392 makes leading and trailing whitespace
+    significant and forbids an empty member, so ``" a"`` and ``"a"`` are different
+    values and ``"a,,b"`` is a malformed format rather than two values.
+
+    The sibling of ``json_format_field()`` and ``json_format_fields()``, which parse the
+    ``json`` datatype's format. A consumer checking a value against a discovered enum, or
+    rendering its options, was splitting the string itself (GH #142).
+    """
+    return format.split(",") if isinstance(format, str) and format else None
 
 
 def _encode_enum(value: Any, format_: Any) -> tuple:
     payload = str(value.value) if isinstance(value, Enum) else str(value)
     if payload == "":
         return None, "enumEmpty"
-    allowed = _enum_values(format_)
+    allowed = enum_format_values(format_)
     if allowed is not None and payload not in allowed:
         return None, "enumNotInFormat"
     return payload, None
@@ -684,7 +766,7 @@ def _check_color_payload(payload: str, format_: Any) -> Optional[str]:
     ranges = _COLOR_RANGES.get(kind)
     if ranges is None:
         return "colorType"
-    allowed = _enum_values(format_)
+    allowed = enum_format_values(format_)
     if allowed is not None and kind not in allowed:
         return "colorTypeNotInFormat"
     if len(parts) != len(ranges) + 1:
@@ -704,7 +786,7 @@ def _encode_color(value: Any, format_: Any) -> tuple:
     if isinstance(value, (tuple, list)):
         # Components alone: encode them in the property's preferred (first) color
         # format (convention.md:393).
-        allowed = _enum_values(format_)
+        allowed = enum_format_values(format_)
         if not allowed:
             return None, "colorFormatMissing"
         components = []
@@ -986,7 +1068,7 @@ def _parse_set_payload(text: str, datatype: Any, format_: Any, current: Any) -> 
     if datatype == PropertyDatatype.BOOLEAN:
         return (text, None) if text in ("true", "false") else (None, "booleanGrammar")
     if datatype == PropertyDatatype.ENUM:
-        allowed = _enum_values(format_)
+        allowed = enum_format_values(format_)
         if text == "" or (allowed is not None and text not in allowed):
             return None, "enumNotInFormat"
         return text, None
@@ -3020,7 +3102,7 @@ class Device:
         # same version while it does not, so a reconnect republishes an identical
         # document: the top 52 bits of the content hash, an integer below 2^53 that
         # every JSON consumer reads exactly.
-        description["version"] = int(self._description_content_hash(description)[:13], 16)
+        description["version"] = description_version(description)
         return description
 
     def set_state(self, state: DeviceState) -> bool:
@@ -3650,13 +3732,12 @@ class Device:
 
     @staticmethod
     def _description_content_hash(description: dict) -> str:
+        """Deprecated alias for the module-level ``description_content_hash()``.
+
+        Kept because rust-sdk's vector generator calls it, which is what prompted the
+        public pair (GH #142); it will go once that has moved.
         """
-        SHA-256 of a $description dict with `version` removed. ``description()``
-        derives ``version`` from this hash, and the publish gate compares it to
-        decide whether the document changed.
-        """
-        content = {k: v for k, v in description.items() if k != "version"}
-        return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+        return description_content_hash(description)
 
     def publish_description(self, republish: bool = False) -> None:
         """Publish this device's ``$description`` if its content changed.
@@ -4140,11 +4221,6 @@ def _retained_counts(description: Any) -> dict:
             1 for p in properties.values() if not isinstance(p, dict) or p.get("retained", True) is not False
         )
     return counts
-
-
-def _retained_property_count(description: Any) -> int:
-    """Properties a $description declares as retained (the Homie 5 default)."""
-    return sum(_retained_counts(description).values())
 
 
 class Controller:
@@ -5344,8 +5420,10 @@ class Controller:
 
         if qos is not None:
             effective_qos = qos
-        elif self._is_non_retained(device_id, node_id, property_id):
+        elif self.property_is_retained(device_id, node_id, property_id) is False:
             # A /set to a non-retained property goes at QoS 0 (convention.md:49, :695).
+            # `is False` rather than truthiness: the query is tri-state, and an
+            # undiscovered property answers None, which keeps the controller's own QoS.
             effective_qos = 0
         else:
             effective_qos = self._qos
@@ -5363,15 +5441,28 @@ class Controller:
             logger.error(f"reason=setPropertyException,error={e}")
             return False
 
-    def _is_non_retained(self, device_id: str, node_id: str, property_id: str) -> bool:
-        """True when the device's discovered $description marks the property retained=false."""
+    def property_is_retained(self, device_id: str, node_id: str, property_id: str) -> Optional[bool]:
+        """Whether a discovered property is retained, or None when that is not known.
+
+        TRI-STATE deliberately. ``retained`` is absent from a ``$description`` whenever it
+        is true, since that is the Homie default (convention.md:49), so absent means
+        retained and only a literal ``false`` means not. ``None`` is the separate answer
+        for a device, node or property this controller has not discovered, which a plain
+        bool cannot distinguish from an answer.
+
+        ``set_property()`` uses it to pick a ``/set`` QoS and treats ``None`` as the
+        controller's default; a caller sending its own ``/set`` needs the same answer and
+        had no way to ask (GH #142).
+        """
         device = self.devices.get(device_id)
         node: Any = device.description if device is not None else None
         for key in ("nodes", node_id, "properties", property_id):
             if not isinstance(node, dict):
-                return False
+                return None
             node = node.get(key)
-        return isinstance(node, dict) and node.get("retained") is False
+        if not isinstance(node, dict):
+            return None
+        return node.get("retained") is not False
 
     def set_property_json(
         self,

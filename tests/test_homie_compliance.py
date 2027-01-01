@@ -8,6 +8,7 @@ import decimal
 import enum
 from fractions import Fraction
 import inspect
+import hashlib
 import json
 import logging
 import socket
@@ -18,6 +19,10 @@ import pytest
 from ebus_mqtt_client import MqttClient
 
 from ebus_sdk.homie import (
+    description_content_hash,
+    enum_format_values,
+    description_version,
+    property_description_problem,
     EBUS_HOMIE_DOMAIN,
     EBUS_HOMIE_VERSION_MAJOR,
     Device,
@@ -448,6 +453,106 @@ class TestWarnInvalidOnce:
         with caplog.at_level(logging.WARNING, logger="homie"):
             _warn_invalid_once(device, "p1", "reason=p1,id=a")
         assert "will raise" not in caplog.text
+
+
+class TestPropertyDescriptionPredicate:
+    """The predicate beside the raising mutators (GH #142)."""
+
+    @pytest.mark.parametrize(
+        "datatype, fmt, problem",
+        [
+            (PropertyDatatype.INTEGER, None, None),
+            (PropertyDatatype.ENUM, "a,b", None),
+            (PropertyDatatype.ENUM, "a,,b", "propertyEnumFormatEmptyValue"),
+            (PropertyDatatype.ENUM, "a,a", "propertyEnumFormatDuplicate"),
+            (PropertyDatatype.ENUM, None, "propertyFormatMissing"),
+            (PropertyDatatype.COLOR, "rgb,cmyk", "propertyColorFormatInvalid"),
+            ("bogus", None, "propertyDatatypeUnknown"),
+            (None, None, "propertyDatatypeMissing"),
+        ],
+    )
+    def test_it_reports_the_reason_code(self, datatype, fmt, problem):
+        assert property_description_problem(datatype, fmt) == problem
+
+    def test_retained_none_is_reported_and_defaults_true(self):
+        assert property_description_problem(PropertyDatatype.INTEGER, None, None) == "propertyRetainedNull"
+        assert property_description_problem(PropertyDatatype.INTEGER) is None
+
+    @pytest.mark.parametrize(
+        "datatype, fmt",
+        [
+            (PropertyDatatype.ENUM, "a,,b"),
+            (PropertyDatatype.ENUM, "a,a"),
+            (PropertyDatatype.COLOR, "cmyk"),
+            (PropertyDatatype.ENUM, "a,b"),
+            (PropertyDatatype.INTEGER, None),
+        ],
+    )
+    def test_it_agrees_with_the_constructor(self, datatype, fmt):
+        """Promoted rather than copied: the raise derives its reason from the predicate,
+        so they cannot describe different rules."""
+        predicted = property_description_problem(datatype, fmt)
+        try:
+            Property(id="p", datatype=datatype, format=fmt)
+            raised = None
+        except ValueError as e:
+            raised = str(e).split(",")[0].removeprefix("reason=")
+        assert predicted == raised
+
+
+class TestEnumFormatValues:
+    """The enum format parser, sibling to the exported json ones (GH #142)."""
+
+    def test_it_splits_literally(self):
+        """convention.md:392 makes surrounding whitespace significant, so the split is
+        literal rather than stripped."""
+        assert enum_format_values("on,off") == ["on", "off"]
+        assert enum_format_values(" a,b ") == [" a", "b "]
+
+    @pytest.mark.parametrize("value", ["", None, 5])
+    def test_it_reports_no_values_rather_than_an_empty_list(self, value):
+        assert enum_format_values(value) is None
+
+    def test_a_malformed_format_is_the_predicate_s_job(self):
+        """It splits; whether the result is legal is property_description_problem's."""
+        assert enum_format_values("a,,b") == ["a", "", "b"]
+        assert property_description_problem(PropertyDatatype.ENUM, "a,,b") == "propertyEnumFormatEmptyValue"
+
+
+class TestDescriptionHashExports:
+    """The pair rust-sdk was reaching into the private method for (GH #142)."""
+
+    def _described(self):
+        node = Node(id="n", name="N", type="t")
+        device = Device(id="root", name="R", type="dev.test", nodes=[node])
+        node.add_property(Property(id="p", value=1, datatype=PropertyDatatype.INTEGER))
+        return device.description()
+
+    def test_the_version_in_the_document_is_the_exported_derivation(self):
+        description = self._described()
+        assert description["version"] == description_version(description)
+
+    def test_the_version_is_the_top_52_bits_of_the_digest(self):
+        description = self._described()
+        assert description_version(description) == int(description_content_hash(description)[:13], 16)
+        assert 0 <= description_version(description) < 2**52
+
+    def test_the_private_alias_still_agrees(self):
+        """Kept until rust-sdk's vector generator moves off it."""
+        description = self._described()
+        assert Device._description_content_hash(description) == description_content_hash(description)
+
+    def test_hashing_the_published_bytes_does_not_reproduce_it(self):
+        """The trap the docstring names: the canonical form is sorted and the published
+        document is not, so a consumer must reparse rather than hash the payload."""
+        description = self._described()
+        published = json.dumps(description)
+        assert hashlib.sha256(published.encode()).hexdigest() != description_content_hash(description)
+
+    def test_it_ignores_the_version_key(self):
+        description = self._described()
+        without = {k: v for k, v in description.items() if k != "version"}
+        assert description_content_hash(without) == description_content_hash(description)
 
 
 class TestDescriptionVersion:

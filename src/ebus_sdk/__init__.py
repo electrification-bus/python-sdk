@@ -23,7 +23,10 @@ from .homie import (
 
 # Constants
 from .homie import (
+    EBUS_HOMIE_DOMAIN,
     EBUS_HOMIE_MQTT_QOS,
+    EBUS_HOMIE_VERSION_MAJOR,
+    EBUS_HOMIE_VERSION_MINOR,
     HOMIE_EFFECTIVE_STATE_TABLE,
     HOMIE_EMPTY_STRING_PAYLOAD,
 )
@@ -32,8 +35,12 @@ from .homie import (
 from .homie import (
     datatype_from_type,
     ebus_cfg_add_auth,
+    description_content_hash,
+    description_version,
+    enum_format_values,
     homie_domain_problem,
     homie_id_problem,
+    property_description_problem,
     sanitize_homie_id,
     encode_empty_string,
     decode_empty_string,
@@ -101,14 +108,21 @@ __all__ = [
     "PropertyDatatype",
     "Unit",
     # Constants
+    "EBUS_HOMIE_DOMAIN",
     "EBUS_HOMIE_MQTT_QOS",
+    "EBUS_HOMIE_VERSION_MAJOR",
+    "EBUS_HOMIE_VERSION_MINOR",
     "HOMIE_EFFECTIVE_STATE_TABLE",
     "HOMIE_EMPTY_STRING_PAYLOAD",
     # Utilities
     "datatype_from_type",
     "ebus_cfg_add_auth",
+    "description_content_hash",
+    "description_version",
+    "enum_format_values",
     "homie_domain_problem",
     "homie_id_problem",
+    "property_description_problem",
     "sanitize_homie_id",
     "encode_empty_string",
     "decode_empty_string",
