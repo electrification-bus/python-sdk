@@ -35,8 +35,10 @@ from .homie import (
 from .homie import (
     datatype_from_type,
     ebus_cfg_add_auth,
+    capability_of,
     description_content_hash,
     description_version,
+    device_class_of,
     enum_format_values,
     homie_domain_problem,
     homie_id_problem,
@@ -117,8 +119,10 @@ __all__ = [
     # Utilities
     "datatype_from_type",
     "ebus_cfg_add_auth",
+    "capability_of",
     "description_content_hash",
     "description_version",
+    "device_class_of",
     "enum_format_values",
     "homie_domain_problem",
     "homie_id_problem",

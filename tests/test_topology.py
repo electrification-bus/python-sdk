@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from ebus_sdk import (
     CONNECTION_NODE_TYPE,
     DiscoveredDevice,
     SiteTopology,
+    capability_of,
+    device_class_of,
 )
+from ebus_sdk.declaration import DeviceSpec
+from ebus_sdk.topology import _short_type
 
 
 def _dev(device_id, device_type, connection=None):
@@ -211,3 +217,49 @@ def test_serializers_handle_quotes_and_are_balanced():
     assert dot.count("{") == dot.count("}")
     assert '\\"' in dot  # the quote is escaped for DOT
     assert "#quot;" in topo.to_mermaid()  # and for Mermaid
+
+
+class TestTypeParsers:
+    """The parsers beside the public DeviceSpec.resolve_device_type formatter (GH #142)."""
+
+    @pytest.mark.parametrize(
+        "device_class",
+        ["circuit", "bridge", "distribution-enclosure", "distribution-enclosure.circuit", "esp32.sensors"],
+    )
+    def test_it_inverts_the_public_formatter(self, device_class):
+        """Including for a DOTTED class, where taking the last segment names the wrong
+        one: energy.ebus.device.distribution-enclosure.circuit is not the circuit class."""
+        formatted = DeviceSpec(device_class=device_class).resolve_device_type()
+        assert device_class_of(formatted) == device_class
+
+    @pytest.mark.parametrize(
+        "device_type",
+        ["com.acme.widget.toaster", "energy.ebus.capability.doe", "energy.ebus.device.", "", None],
+    )
+    def test_a_type_outside_the_namespace_has_no_class(self, device_type):
+        """The case worth getting right: the specification lets a manufacturer use its
+        own prefix, so a parser that does not check it invents an eBus class."""
+        assert device_class_of(device_type) is None
+
+    @pytest.mark.parametrize("capability", ["doe", "connection", "breaker", "charge-limit"])
+    def test_capability_of_inverts_the_namespace(self, capability):
+        assert capability_of(f"energy.ebus.capability.{capability}") == capability
+
+    @pytest.mark.parametrize(
+        "node_type", ["energy.ebus.device.circuit", "com.acme.node.thing", "energy.ebus.capability.", "", None]
+    )
+    def test_a_node_type_outside_the_namespace_has_no_capability(self, node_type):
+        assert capability_of(node_type) is None
+
+    def test_it_does_not_fall_back_to_a_node_id(self):
+        """The SDK's HA bridge keeps a lenient variant that does; this one is the
+        authoritative answer, and a publisher may name a node anything."""
+        assert capability_of(None) is None
+
+    def test_the_connection_constant_agrees_with_the_parser(self):
+        assert capability_of(CONNECTION_NODE_TYPE) == "connection"
+
+    def test_the_diagram_label_prefers_the_class_but_still_labels_a_foreign_type(self):
+        assert _short_type("energy.ebus.device.esp32.sensors") == "esp32.sensors"
+        assert _short_type("com.acme.widget.toaster") == "toaster"
+        assert _short_type(None) is None

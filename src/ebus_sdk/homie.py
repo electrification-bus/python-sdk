@@ -178,6 +178,54 @@ def description_version(description: dict) -> int:
     return int(description_content_hash(description)[:13], 16)
 
 
+# The two eBus type namespaces (specification framework.md:88, requirement 14). Private:
+# the parsers below are the interface, and exporting the strings invites the string
+# surgery they exist to replace.
+_DEVICE_TYPE_PREFIX = "energy.ebus.device."
+_CAPABILITY_TYPE_PREFIX = "energy.ebus.capability."
+
+
+def device_class_of(device_type: Optional[str]) -> Optional[str]:
+    """The eBus device class behind a device's ``$type``, or None if it has none.
+
+    The inverse of ``DeviceSpec.resolve_device_type()``, which formats
+    ``energy.ebus.device.{device_class}``. They round-trip, including for a DOTTED
+    class: ``energy.ebus.device.distribution-enclosure.circuit`` yields
+    ``distribution-enclosure.circuit``, where taking the last dotted segment would
+    yield ``circuit`` and name the wrong class.
+
+    Returns None for a type outside the namespace, which is the case worth getting
+    right: the specification lets a manufacturer use its own prefix, so a parser that
+    does not check it turns ``com.acme.widget.toaster`` into the eBus class
+    ``toaster``.
+
+    This is a NAMESPACE check, not a vocabulary one. The specification enumerates no
+    closed set of device classes, so a well-formed class this SDK has never heard of
+    is returned as given rather than refused.
+    """
+    if not device_type or not device_type.startswith(_DEVICE_TYPE_PREFIX):
+        return None
+    return device_type[len(_DEVICE_TYPE_PREFIX) :] or None
+
+
+def capability_of(node_type: Optional[str]) -> Optional[str]:
+    """The eBus capability behind a node's ``$type``, or None if it has none.
+
+    The parallel of ``device_class_of()`` for ``energy.ebus.capability.*``, and strict
+    for the same reason.
+
+    Deliberately does NOT fall back to the node id. A node id is conventionally the
+    capability name and every capture to hand agrees, but the specification makes the
+    TYPE authoritative and a publisher may name the node anything, so reading the id
+    instead works until one does. ``ebus_sdk.ha`` keeps a lenient variant that does
+    fall back, because the Home Assistant bridge maps whatever it is given rather than
+    rejecting it.
+    """
+    if not node_type or not node_type.startswith(_CAPABILITY_TYPE_PREFIX):
+        return None
+    return node_type[len(_CAPABILITY_TYPE_PREFIX) :] or None
+
+
 def homie_domain_problem(value: Any) -> Optional[str]:
     """Why ``value`` is not a usable Homie domain, or None when it is.
 

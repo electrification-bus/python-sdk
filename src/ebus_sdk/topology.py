@@ -29,8 +29,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+from .homie import _CAPABILITY_TYPE_PREFIX, device_class_of
+
 # The connection capability's node type and property ids (capabilities/connection.md).
-CONNECTION_NODE_TYPE = "energy.ebus.capability.connection"
+# Built from the namespace the parser strips, so the constant and ``capability_of()``
+# cannot drift: ``capability_of(CONNECTION_NODE_TYPE) == "connection"``.
+CONNECTION_NODE_TYPE = f"{_CAPABILITY_TYPE_PREFIX}connection"
 
 # Device-type suffix -> connection-point class. `lugs` splits on service-rating
 # (present => the service-entrance root; absent => a downstream feedthrough).
@@ -159,10 +163,17 @@ def _read_record(device) -> Optional[ConnectionRecord]:
 
 
 def _short_type(device_type: Optional[str]) -> Optional[str]:
-    """The last dotted segment of a device type (``...device.mid`` -> ``mid``)."""
+    """A short LABEL for a device type, for the DOT and Mermaid renderings.
+
+    The eBus class where there is one, so a dotted class reads in full
+    (``...device.esp32.sensors`` labels as ``esp32.sensors``, not ``sensors``), and the
+    last dotted segment otherwise so a manufacturer type still gets a short label rather
+    than none. Not ``device_class_of()`` alone: that answers None for a foreign type,
+    which is right for a question about eBus classes and wrong for a diagram label.
+    """
     if not device_type:
         return None
-    return device_type.rsplit(".", 1)[-1]
+    return device_class_of(device_type) or device_type.rsplit(".", 1)[-1]
 
 
 def _node_label_parts(node: "TopologyNode") -> List[str]:
