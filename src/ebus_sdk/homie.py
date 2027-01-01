@@ -126,8 +126,19 @@ def _warn_invalid_once(owner: Any, problem: str, message: str) -> None:
 _HOMIE_ID = re.compile(r"[a-z0-9-]+", re.ASCII)
 
 
-def _homie_id_problem(value: Any) -> Optional[str]:
-    """Why ``value`` is not a valid Homie topic id, or None when it is."""
+def homie_id_problem(value: Any) -> Optional[str]:
+    """Why ``value`` is not a valid Homie topic id, or None when it is.
+
+    Returns ``"empty"``, ``"reservedDollar"`` or ``"invalidCharacter"``, the same
+    strings the id raises carry as ``problem=``, so a caller refusing an id of its own
+    can match the SDK's vocabulary.
+
+    This is the PREDICATE; ``sanitize_homie_id()`` is the coercion. Comparing a value
+    against its sanitized form is not a validity test: the coercion collapses hyphen
+    runs and strips edge hyphens, which the rule permits, so it rejects ``a--b``,
+    ``-a`` and ``a-``, and it returns ``""`` unchanged, which the rule forbids. Use
+    this to check and that to coerce (GH #138).
+    """
     if not isinstance(value, str) or not value:
         return "empty"
     if value.startswith("$"):
@@ -147,7 +158,7 @@ def _check_homie_id(kind: str, value: Any) -> None:
     and an empty node id left a ``$description`` naming a property whose topic never
     existed. ``sanitize_homie_id()`` is the escape for an id derived from vendor data.
     """
-    problem = _homie_id_problem(value)
+    problem = homie_id_problem(value)
     if problem is not None:
         raise ValueError(f"reason={kind}IdInvalid,{kind}ID={value},problem={problem}")
 
@@ -970,6 +981,9 @@ def sanitize_homie_id(value: Optional[str]) -> str:
       3. dropping any other character outside ``[a-z0-9-]``
       4. collapsing runs of hyphens
       5. stripping leading/trailing hyphens
+
+    Steps 4 and 5 are why ``sanitize_homie_id(value) == value`` is NOT a validity
+    test: both fold forms the rule permits. Use ``homie_id_problem()`` to check.
 
     Steps 4 and 5 are deliberate extra normalization, not spec requirements: a
     pure-digit id (e.g. a bare meter serial ``000010024176``) is legal as-is.
@@ -5386,7 +5400,7 @@ class Controller:
         # producer input #91's raise policy is about. A `+` or `#` segment would be
         # refused by paho anyway, with the link up or down; the rest reached the bus as
         # a topic no conforming consumer subscribes to.
-        if any(_homie_id_problem(segment) is not None for segment in str(subtopic).split("/")):
+        if any(homie_id_problem(segment) is not None for segment in str(subtopic).split("/")):
             logger.warning(f"reason=broadcastSubtopicInvalid,subtopic={subtopic}")
             return False
         broadcast_topic = f"{self.homie_domain}/{EBUS_HOMIE_VERSION_MAJOR}/$broadcast/{subtopic}"

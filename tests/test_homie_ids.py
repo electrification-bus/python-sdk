@@ -16,6 +16,7 @@ from ebus_sdk.homie import (
     Node,
     Property,
     PropertyDatatype,
+    homie_id_problem,
     sanitize_homie_id,
 )
 
@@ -298,6 +299,43 @@ class TestBroadcastSubtopic:
             log.removeHandler(handler)
         assert any("broadcastSubtopicInvalid" in r.getMessage() for r in records)
         assert not any("will raise" in r.getMessage() for r in records)
+
+
+class TestHomieIdProblem:
+    """The predicate, exported beside the coercion (GH #138)."""
+
+    @pytest.mark.parametrize(
+        "value, problem",
+        [
+            ("panel-1", None),
+            ("a--b", None),
+            ("-a", None),
+            ("a-", None),
+            ("000010024176", None),
+            ("", "empty"),
+            (None, "empty"),
+            ("$x", "reservedDollar"),
+            ("Panel_1", "invalidCharacter"),
+        ],
+    )
+    def test_it_reports_the_same_problem_the_raises_carry(self, value, problem):
+        assert homie_id_problem(value) == problem
+
+    @pytest.mark.parametrize("value", ["a--b", "-a", "a-", ""])
+    def test_sanitizing_is_not_a_validity_test(self, value):
+        """The trap this predicate exists to close. The coercion collapses hyphen runs
+        and strips edge hyphens, which the rule permits, and returns "" unchanged,
+        which it forbids, so comparing against it disagrees in both directions."""
+        assert (sanitize_homie_id(value) == value) is not (homie_id_problem(value) is None)
+
+    def test_the_constructors_refuse_exactly_what_it_reports(self):
+        for value in ["panel-1", "a--b", "-a", "a-", "", "$x", "Panel_1"]:
+            refused = False
+            try:
+                Device(id=value)
+            except ValueError:
+                refused = True
+            assert refused is (homie_id_problem(value) is not None), value
 
 
 class TestSanitizeHomieId:
