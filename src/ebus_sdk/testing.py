@@ -90,13 +90,8 @@ class RecordingTransport:
 
     # The declared transport surface.
 
-    def publish(self, topic: str, data: str, qos: int = 1, retain: bool = False) -> object:
-        # Normalized with str(): the SDK publishes `$state` as a `DeviceState`, which is a
-        # StrEnum and so reaches the wire correctly, but a broker holds a string and not a
-        # Python enum. Storing it raw would put an enum in `retained` whose repr reads
-        # `<DeviceState.READY: 'ready'>` in a failure message, and whose type a strict
-        # assertion would trip over, neither of which a real broker would produce.
-        data = str(data)
+    def publish(self, topic: str, data: Any, qos: int = 1, retain: bool = False) -> object:
+        data = _as_payload(data)
         self.published.append(PublishedMessage(topic, data, qos, retain))
         if retain:
             if data == "":
@@ -177,6 +172,28 @@ class RecordingTransport:
                 "A test that needs it is testing the client the SDK builds, not an injected transport."
             )
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+
+def _as_payload(data: Any) -> str:
+    """What a broker would hold for ``data``, written as the real client writes it.
+
+    Not ``str(data)``. The SDK publishes ``$state`` as a ``DeviceState``, and before
+    Python 3.11 ``StrEnum`` is a shim over ``(str, Enum)`` whose ``__str__`` gives
+    ``DeviceState.READY`` rather than ``ready``. paho encodes the str VALUE, so the wire
+    is right on every version and only a ``str()`` here would diverge from it: the store
+    would hold ``ready`` on 3.11+ and ``DeviceState.READY`` on 3.10, which is a test
+    double disagreeing with the thing it models, on one Python only.
+
+    Storing the object raw is the other wrong answer: a broker holds a string, not a
+    Python enum, and an enum in ``retained`` reads as ``<DeviceState.READY: 'ready'>``
+    in a failure message and fails a strict type assertion.
+    """
+    if isinstance(data, str):
+        # Bypasses any subclass __str__, which is the whole point.
+        return str.__str__(data)
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data).decode("utf-8", errors="replace")
+    return str(data)
 
 
 def _pytest_fixture(fn: Callable[[], "RecordingTransport"]) -> Any:

@@ -65,6 +65,27 @@ class TestTheRetainedStore:
         _device(transport)
         assert type(transport.retained["ebus/5/dev/$state"]) is str
 
+    def test_a_pre_311_str_enum_stores_its_value_not_its_name(self):
+        """Pinned against the `(str, Enum)` shape `StrEnum` falls back to before Python
+        3.11, whose `__str__` gives `Shape.READY`. paho encodes the str VALUE, so a
+        `str()` here would make the double disagree with the wire on 3.10 alone. CI
+        caught exactly that; this asserts it on every version."""
+        from enum import Enum
+
+        class Shape(str, Enum):
+            READY = "ready"
+
+        assert str(Shape.READY) != "ready"  # the trap itself
+        transport = RecordingTransport()
+        transport.publish("t", Shape.READY, retain=True)
+        assert transport.retained["t"] == "ready"
+        assert type(transport.retained["t"]) is str
+
+    def test_bytes_are_decoded_as_a_broker_would_hold_them(self):
+        transport = RecordingTransport()
+        transport.publish("t", b"42", retain=True)
+        assert transport.retained["t"] == "42"
+
     def test_topics_lists_the_store_sorted_and_filtered(self):
         transport = RecordingTransport()
         _device(transport)[1].set_value(1)
