@@ -4,6 +4,10 @@ All notable changes to `ebus-sdk` are recorded here. Format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `homie_id_problem()`, exported from `ebus_sdk`: why a value is not a valid Homie topic id, as `None` or one of `empty`, `reservedDollar`, `invalidCharacter`, the same strings the id raises carry as `problem=`. A consumer that composes ids and wants to refuse an invalid one with provenance the SDK cannot carry, naming the profile file or the template responsible, previously had no supported check and the obvious derivation was wrong in both directions: `sanitize_homie_id(value) == value` rejects `a--b`, `-a` and `a-`, which the id rule permits, because the coercion collapses hyphen runs and strips edge hyphens, and accepts `""`, which the rule forbids. Both functions now say which is the predicate and which the coercion ([#138](https://github.com/electrification-bus/python-sdk/issues/138)).
+
 ## [0.31.0] — 2026-12-31
 
 Invalid ids, topics and domains raise, discharging #91's warn-then-raise policy for phase 2. Breaking for a producer whose ids come from vendor data: run them through `sanitize_homie_id()`.
