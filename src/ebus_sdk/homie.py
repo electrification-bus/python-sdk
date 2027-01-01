@@ -1928,7 +1928,9 @@ class Property:
             property["unit"] = self._unit
         return property
 
-    def _settable_callback(self, topic: str, payload: Union[bytes, bytearray], retained: Optional[bool] = None) -> None:
+    def _settable_callback(
+        self, topic: str, payload: Union[bytes, bytearray, str], retained: Optional[bool] = None
+    ) -> None:
         """
         For each settable property, there is a property/set topic that can be published to
         This is the callback for the subscription to each such property/set topic
@@ -1984,7 +1986,13 @@ class Property:
             logger.info(f"reason=propertySetCallbackPropertyNoSetCallback,propertyID={property_id}")
             return
         try:
-            decoded_payload = payload.decode("utf-8")
+            decoded_payload = _decode_payload(topic, payload)
+            if decoded_payload is None:
+                # Not UTF-8. `_decode_payload` has logged reason=payloadNotUtf8; before
+                # this the UnicodeDecodeError fell through to the generic handler below
+                # and was reported as propertySetCallbackException, which named the
+                # callback for a fault in the payload.
+                return
             value, problem = _parse_set_payload(decoded_payload, self._datatype, self._format, self._value)
             if problem is None and self.is_json_datatype():
                 # Validate the decoded command against the property's $format
@@ -4216,12 +4224,23 @@ _ALL_NODES = "*"
 _DEVICE_STATES = frozenset(state.value for state in DeviceState)
 
 
-def _decode_payload(topic: str, payload: Union[bytes, str]) -> Optional[str]:
-    """Decode an inbound payload as UTF-8 (convention.md:76), or log and return None."""
-    if not isinstance(payload, bytes):
+def _decode_payload(topic: str, payload: Union[bytes, bytearray, str]) -> Optional[str]:
+    """Decode an inbound payload as UTF-8 (convention.md:76), or log and return None.
+
+    Takes str as well as bytes because a caller-supplied transport may deliver either:
+    ``MqttTransport.subscribe`` types its callback as ``Any`` and paho's bytes are a
+    property of paho, not of the contract (GH #149).
+
+    ``bytearray`` is decoded too. It is not an instance of ``bytes``, so the earlier
+    not-bytes test returned one unchanged and a str-typed caller then worked on a
+    bytearray.
+    """
+    if isinstance(payload, str):
+        return payload
+    if not isinstance(payload, (bytes, bytearray)):
         return payload
     try:
-        return payload.decode("utf-8")
+        return bytes(payload).decode("utf-8")
     except UnicodeDecodeError:
         logger.warning(f"reason=payloadNotUtf8,topic={topic}")
         return None
