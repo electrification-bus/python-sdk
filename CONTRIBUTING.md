@@ -58,6 +58,19 @@ This SDK does the same for its own transport dependency, `ebus-mqtt-client`: flo
 
 Two consequences worth stating, since the alternative is relying on a cap that does not actually read the changelog for you. `ebus-sdk` is 0.x on SemVer, so a minor release is allowed to break API, and several have; the CHANGELOG marks what broke and for which role, producer or consumer. And a consumer should not declare `ebus-mqtt-client` itself: this SDK declares it and does not import paho directly, so a sibling floor is a second place to forget to raise.
 
+### Before you reimplement something
+
+**If you are about to write a helper you think another consumer of this SDK would also need, open an issue first.** Twice now a consumer has written its own copy of something this SDK already had privately, and in both cases the right answer was for the SDK to export it:
+
+- a broker-free test transport, hand-rolled by two consumers before the SDK's own double was the obvious thing to promote;
+- `homie_id_problem()`, reimplemented because the SDK exported only the coercion `sanitize_homie_id()` and no predicate, and deriving one from the coercion is wrong in both directions.
+
+Neither was a mistake by the consumer. A leading underscore says *do not touch*, so reimplementing is the defensible reading, and nobody should be reaching into `ebus_sdk.homie`'s private names. The defect each time was that the SDK's public surface was missing a companion to something it already shipped.
+
+So: ask. A one-line issue saying "I am about to write X, does this belong here?" costs less than two copies that drift, and the answer is often a rename away. If the answer is no, the issue records why, which is worth having the next time someone asks.
+
+The same applies in reverse. When a consumer's own code turns out to be the better design, say so and the SDK will take it: the drain-barrier test double in `tests/` came from a consumer's teardown suite, and its placement rule for the subscription-pacing marker came from a contributor's fix.
+
 ## Code of conduct
 
 Be respectful and constructive. We appreciate everyone who takes the time to file an issue, start a discussion, or send a pull request.
